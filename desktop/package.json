@@ -1,0 +1,45 @@
+{
+  "name": "nikonmultipull-desktop",
+  "version": "0.1.0",
+  "description": "NikonMultiPull 桌面端：多台尼康相机 PTP/IP 无线自动拉取的 Electron 原理验证应用",
+  "main": "src/main/main.js",
+  "author": "NikonMultiPull",
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/unit.test.js test/integration.test.js",
+    "test:unit": "node --test test/unit.test.js",
+    "test:integration": "node --test test/integration.test.js",
+    "probe": "node scripts/probe.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win nsis portable"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "playwright": "^1.66.1"
+  },
+  "build": {
+    "appId": "dev.nikonmultipull.desktop",
+    "productName": "NikonMultiPull",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "scripts/probe.js",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
