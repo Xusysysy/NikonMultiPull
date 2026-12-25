@@ -260,6 +260,13 @@ class CameraActor(
         }
     }
 
+    /** 手动重试：立刻用当前会话对账一次（失败/暂停的记录会重新入队） */
+    fun reconcileNow() {
+        val s = session ?: return
+        val sc = scope ?: return
+        sc.launch { runCatching { reconcileOnce(s) } }
+    }
+
     /** 对账：GetObjectHandles 找出 ObjectAdded 丢失/文件未写完的对象；已下载的按去重键跳过 */
     suspend fun reconcileOnce(sess: PtpIpSession) {
         val handles = runCatching { sess.getObjectHandles() }.getOrNull() ?: return

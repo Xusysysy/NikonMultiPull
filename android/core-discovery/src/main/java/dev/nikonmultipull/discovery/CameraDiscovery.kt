@@ -100,7 +100,12 @@ class CameraDiscovery(private val context: Context) {
         fun txtAttributes(info: NsdServiceInfo): Map<String, String> {
             val out = HashMap<String, String>()
             runCatching {
-                for ((k, v) in info.attributes) out[String(k).lowercase()] = String(v)
+                val attrs = info.attributes
+                for ((k, v) in attrs) {
+                    val key = if (k is ByteArray) String(k) else k.toString()
+                    val value = if (v is ByteArray) String(v) else v.toString()
+                    out[key.lowercase()] = value
+                }
             }
             return out
         }
