@@ -79,54 +79,74 @@ function mdnsQuery({ service = '_ptp._tcp.local', timeoutMs = 2500, onFound } = 
   return new Promise((resolve) => {
     const found = new Map();
     const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const wanted = new Set(); // 已发现的 _ptp._tcp 服务实例名（PTR 目标）
     const sendQuery = (name, qtype) => {
       const packet = buildQuery(name, qtype);
       try { sock.send(packet, 5353, '224.0.0.251'); } catch { /* ignore */ }
     };
     sock.on('error', () => {});
+    const ensureEntry = (name) => {
+      const key = String(name || '').toLowerCase();
+      let e = found.get(key);
+      if (!e) { e = { serviceInstance: name }; found.set(key, e); }
+      return e;
+    };
     sock.on('message', (msg) => {
       try {
         const r = parseResponse(msg);
-        // 记录 PTR 服务
+        // PTR：只关心 _ptp._tcp 的服务实例；随后查询其 SRV（同时拿到实例名，用于后到的 SRV/TXT）
         for (const p of r.ptr) {
-          if (p.target.toLowerCase().includes(service.toLowerCase()) || p.name.toLowerCase() === service.toLowerCase()) {
+          if (p.name.toLowerCase() === service.toLowerCase() || p.target.toLowerCase().includes(service.toLowerCase())) {
+            wanted.add(p.target.toLowerCase());
+            ensureEntry(p.target).serviceInstance = p.target;
             sendQuery(p.target, 33); // SRV
           }
         }
+        // SRV：实例名 -> 主机名 + 端口
         for (const s of r.srv) {
           const key = s.name.toLowerCase();
-          const entry = found.get(key) || { serviceInstance: s.name };
+          const interesting = wanted.has(key) || key.includes(service.toLowerCase()) || !wanted.size;
+          if (!interesting) continue;
+          const entry = ensureEntry(s.name);
           entry.port = s.port; entry.target = s.target;
-          found.set(key, entry);
           sendQuery(s.target, 1); // A
           sendQuery(s.name, 16); // TXT
         }
+        // A：主机名 -> IP
         for (const a of r.a) {
-          for (const [key, entry] of found) {
-            if (entry.target && entry.target.toLowerCase() === a.name.toLowerCase()) { entry.host = a.ip; onFound?.({ ...entry }); }
+          for (const entry of found.values()) {
+            if (entry.target && entry.target.toLowerCase() === a.name.toLowerCase()) {
+              entry.host = a.ip;
+              onFound?.({ ...entry });
+            }
           }
         }
+        // TXT：序列号/型号等（键名按实际广播，取常见写法）
         for (const t of r.txt) {
-          const entry = found.get(t.name.toLowerCase());
-          if (entry) for (const kv of t.txt) { const [k, v] = kv.split('='); if (k) entry[k.toLowerCase()] = v; }
+          const key = t.name.toLowerCase();
+          if (!found.has(key)) continue;
+          const entry = found.get(key);
+          for (const kv of t.txt) {
+            const i = kv.indexOf('=');
+            if (i > 0) entry[kv.slice(0, i).toLowerCase()] = kv.slice(i + 1);
+          }
         }
       } catch { /* 忽略坏包 */ }
     });
     sock.bind(0, () => {
-      try { sock.setBroadcast(true); sock.addMembership('224.0.0.251'); } catch { /* 某些环境不支持，仍可发送查询 */ }
+      try { sock.setBroadcast(true); } catch { /* ignore */ }
+      try { sock.addMembership('224.0.0.251'); } catch { /* 某些环境不支持，仍可发送查询 */ }
       sendQuery(service, 12);
-      setTimeout(() => sendQuery(service, 12), 800);
+      setTimeout(() => sendQuery(service, 12), 700);
     });
     setTimeout(() => {
-      try { sock.close(); } catch {}
-      const list = [...found.values()];
-      const withHost = list.filter((e) => e.host);
-      // 未解析到 A 记录的也返回（让上层用 target 再解析）
-      const result = withHost.length ? withHost : list;
-      resolve(result.map((e) => ({
+      try { sock.close(); } catch { /* ignore */ }
+      const list = [...found.values()].filter((e) => e.target || e.port);
+      resolve(list.map((e) => ({
         host: e.host || null, target: e.target || null, port: e.port || 15740,
-        name: (e.servicenameinstance || e.serviceInstance || '').replace(/\._ptp\._tcp\.local$/i, ''),
-        serial: e.serial || e.serialnumber || null, model: e.model || e.modelname || null,
+        name: (e.serviceinstance || e.serviceInstance || '').replace(/\.?_ptp\._tcp\.local\.?$/i, ''),
+        serial: e.serial || e.serialnumber || e.serial_no || null,
+        model: e.model || e.modelname || e.model_name || null,
         raw: e,
       })));
     }, timeoutMs);
