@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld('nmp', {
   getState: () => ipcRenderer.invoke('state:get'),
   addManual: (host, port, name) => ipcRenderer.invoke('camera:addManual', { host, port, name }),
   scan: () => ipcRenderer.invoke('camera:scan'),
-  pair: (cameraId, pin) => ipcRenderer.invoke('camera:pair', { cameraId, pin }),
+  pair: (cameraId) => ipcRenderer.invoke('camera:pair', { cameraId }),
   setAutoPull: (cameraId, enabled) => ipcRenderer.invoke('camera:setAutoPull', { cameraId, enabled }),
   removeCamera: (cameraId) => ipcRenderer.invoke('camera:remove', { cameraId }),
   retryRecord: (dedupeKey) => ipcRenderer.invoke('record:retry', { dedupeKey }),

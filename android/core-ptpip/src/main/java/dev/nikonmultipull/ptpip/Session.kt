@@ -1,15 +1,20 @@
 package dev.nikonmultipull.ptpip
 
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
@@ -20,17 +25,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class SessionState { DISCONNECTED, CONNECTING, INIT, PAIRING, OPENING_SESSION, READY }
 
 /**
- * 一台相机的 PTP/IP 会话（命令通道 + 事件通道，原始 TCP Socket）。
+ * 一台相机的 PTP/IP 会话（实测 Z6III "连接到计算机" 模式，小端协议）。
  *
- * 线程模型：
- *  - 命令通道：调用方通过 operation() 串行发送（cmdMutex），独立读循环按 transactionId 匹配响应；
- *  - 事件通道：独立读循环，Event 帧通过 SharedFlow 发出；
- *  - 所有 socket 的建立/读写都在 ioDispatcher 上。
- *
- * 握手（尼康式配对，见 README 协议假设）：
- *  1. 有已保存 GUID：InitCommandRequest(guid, friendlyName) → InitCommandAck → 直接 OpenSession
- *  2. 无 GUID 或 GUID 被拒：InitCommandRequest(新 GUID, "pin:<PIN>") → Ack → 持久化该 GUID
- *  3. InitFail(0x2005) = 需要配对；InitFail(0x200F) = PIN 错误
+ * 连接：InitCommandRequest(持久化 GUID) → InitCommandAck → 事件通道 InitEventRequest → InitEventAck
+ *       → OpenSession(1)。事件通道必须应答相机的 ProbeRequest（回 ProbeResponse），并每 8s 发 ProbeRequest 保活。
+ * 配对：InitCommandRequest(新 GUID) → GetDeviceInfo → OpenSession → 0x952B → 0x935A(0x2001) → CloseSession
+ *       （PIN 只在相机屏幕显示，不经网络传输；成功后相机记住该 GUID）
+ * 下载："连接到计算机" 模式卡片对象不可浏览（0x200F AccessDenied）；
+ *       ObjectAdded 事件 → 0x9010 NEXT_TRANSFER(0x2001) 取队列 → 0x1008 GetObjectInfo →
+ *       0x101B GetPartialObject(handle, offset, size) 按偏移分块读取。
  */
 class PtpIpSession(
     private val host: String,
@@ -41,354 +44,325 @@ class PtpIpSession(
     private val operationTimeoutMs: Int = 8000,
     private val log: (String) -> Unit = {},
 ) {
-    private val scope = kotlinx.coroutines.CoroutineScope(ioDispatcher)
-    @Volatile private var cmdSocket: Socket? = null
-    @Volatile private var evtSocket: Socket? = null
-    @Volatile private var cmdInput: BufferedInputStream? = null
-    @Volatile private var evtInput: BufferedInputStream? = null
-    @Volatile private var cmdOut: BufferedOutputStream? = null
-    @Volatile private var evtOut: BufferedOutputStream? = null
-
-    private val writeLock = Any()
-    private val cmdMutex = kotlinx.coroutines.sync.Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val opMutex = Mutex()
     private var tx = 1
 
-    private class Pending(val transactionId: Int, val onData: ((ByteArray, Int, Int) -> Unit)?) {
-        val result = Channel<Any>(Channel.UNLIMITED) // ResponseResult | Throwable
-        var startTotal = -1
-        var data = java.io.ByteArrayOutputStream()
-    }
-    @Volatile private var pending: Pending? = null
-
-    data class ResponseResult(val responseCode: Int, val params: List<Int>, val data: ByteArray, val startTotal: Int)
+    private var cmdSock: Socket? = null
+    private var evtSock: Socket? = null
+    private var cmdStream: FrameStream? = null
+    private var evtStream: FrameStream? = null
+    private var eventJob: Job? = null
+    private var probeJob: Job? = null
+    private val closed = AtomicBoolean(true)
 
     private val _state = MutableStateFlow(SessionState.DISCONNECTED)
     val state: StateFlow<SessionState> = _state
 
-    private val _events = MutableSharedFlow<Frames.EventPacket>(extraBufferCapacity = 64, replay = 64)
+    private val _events = MutableSharedFlow<Frames.EventPacket>(replay = 64, extraBufferCapacity = 64)
     val events: SharedFlow<Frames.EventPacket> = _events
-
-    private val closed = AtomicBoolean(true)
-    private var readerJob: kotlinx.coroutines.Job? = null
-    private var eventJob: kotlinx.coroutines.Job? = null
 
     @Volatile var connectionNumber: Int = 0; private set
     @Volatile var cameraName: String = ""; private set
-    @Volatile var cameraSerial: String = ""; private set
-    @Volatile var cameraModel: String = ""; private set
+    @Volatile var cameraGuid: ByteArray? = null; private set
+
+    data class ResponseResult(val responseCode: Int, val params: List<Int>, val data: ByteArray, val startTotal: Int)
+
+    /** 单条 TCP 通道：后台读循环 + 超时取帧 */
+    private inner class FrameStream(private val socket: Socket) {
+        private val frames = Channel<Frame>(Channel.UNLIMITED)
+        private val input = BufferedInputStream(socket.getInputStream())
+        private val output = BufferedOutputStream(socket.getOutputStream())
+        private val reader = scope.launch {
+            try {
+                val header = ByteArray(8)
+                while (isActive) {
+                    readFully(header)
+                    val len = Buf.readU32(header, 0)
+                    val type = Buf.readU32(header, 4)
+                    if (len < 8 || len > 64 * 1024 * 1024) throw IOException("非法帧长度 $len")
+                    val payload = ByteArray(len - 8)
+                    readFully(payload)
+                    frames.trySend(Frame(type, payload))
+                }
+            } catch (e: Throwable) {
+                frames.close(e)
+            } finally {
+                // 任一通道断开：整个会话失效（状态置 DISCONNECTED，上层据此重连）
+                if (!closed.get()) disconnectFromPeer()
+            }
+        }
+        private fun readFully(buf: ByteArray) {
+            var got = 0
+            while (got < buf.size) {
+                val n = input.read(buf, got, buf.size - got)
+                if (n < 0) throw IOException("对端关闭连接")
+                got += n
+            }
+        }
+        suspend fun next(timeoutMs: Long): Frame {
+            val r = withTimeoutOrNull(timeoutMs) { frames.receiveCatching() }
+                ?: throw PtpException(PtpErrorCode.OPERATION_TIMEOUT, "读取超时(${timeoutMs}ms)")
+            val f = r.getOrNull()
+            if (f != null) return f
+            throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "连接已关闭: ${r.exceptionOrNull()?.message}")
+        }
+        fun send(bytes: ByteArray) {
+            try {
+                synchronized(output) { output.write(bytes); output.flush() }
+            } catch (e: IOException) {
+                throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "写入失败: ${e.message}", e)
+            }
+        }
+        fun close() {
+            runCatching { reader.cancel() }
+            runCatching { socket.close() }
+        }
+    }
 
     private fun setState(s: SessionState) { _state.value = s }
 
-    /**
-     * 建立会话，成功后状态为 READY。返回需要持久化的 guidHex（本次配对生成或已有）。
-     * 首次连接必须提供 pin；已配对相机提供 guidHex 即可。
-     */
-    suspend fun connect(guidHex: String?, pin: String? = null): String {
-        require(guidHex != null || pin != null) { "需要 guidHex 或 pin" }
-        setState(SessionState.CONNECTING)
+    private suspend fun connectSocket(): Socket {
+        val s = Socket()
+        s.tcpNoDelay = true
         try {
-            openCommandChannel()
-            setState(SessionState.INIT)
-            if (guidHex != null) {
-                val accepted = try {
-                    handshake(guidHex, friendlyName)
-                    true
-                } catch (e: PtpException) {
-                    if (e.code != PtpErrorCode.INIT_REJECTED) throw e
-                    log("已保存 GUID 被拒: ${e.message}")
-                    false
-                }
-                if (accepted) {
-                    finishHandshake(guidHex)
-                    return guidHex
-                }
-                if (pin == null) throw PtpException(PtpErrorCode.PAIRING_REQUIRED, "相机不接受已保存的 GUID，需要 PIN 配对")
-                closeSockets()
-                return connectWithPin(pin)
-            }
-            closeSockets()
-            return connectWithPin(pin!!)
-        } catch (e: PtpException) {
-            closeSockets(); setState(SessionState.DISCONNECTED); throw e
+            s.connect(InetSocketAddress(host, port), connectTimeoutMs)
         } catch (e: Exception) {
-            closeSockets(); setState(SessionState.DISCONNECTED)
-            throw PtpException(PtpErrorCode.UNKNOWN, "连接失败: ${e.message}", e)
-        }
-    }
-
-    private suspend fun connectWithPin(pin: String): String {
-        setState(SessionState.CONNECTING)
-        openCommandChannel()
-        setState(SessionState.PAIRING)
-        val random = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
-        val guidHex = Frames.newGuid(random).toHex()
-        try {
-            handshake(guidHex, "pin:$pin")
-        } catch (e: PtpException) {
-            closeSockets(); setState(SessionState.DISCONNECTED)
-            throw PtpException(PtpErrorCode.PAIRING_FAILED, "PIN 配对失败: ${e.message}", e)
-        }
-        finishHandshake(guidHex)
-        return guidHex
-    }
-
-    private suspend fun openCommandChannel() {
-        val sock = Socket()
-        sock.tcpNoDelay = true
-        try {
-            withContext(ioDispatcher) { sock.connect(InetSocketAddress(host, port), connectTimeoutMs) }
-        } catch (e: Exception) {
-            runCatching { sock.close() }
+            runCatching { s.close() }
             throw PtpException(
                 if (e is java.net.SocketTimeoutException) PtpErrorCode.CONNECT_TIMEOUT else PtpErrorCode.CONNECT_FAILED,
                 "连接 $host:$port 失败: ${e.message}", e,
             )
         }
-        cmdSocket = sock
-        cmdInput = BufferedInputStream(sock.getInputStream())
-        cmdOut = BufferedOutputStream(sock.getOutputStream())
-        closed.set(false)
+        return s
     }
 
-    /** InitCommandRequest → 等 Ack / InitFail（握手期间只有本协程在读命令通道） */
-    private suspend fun handshake(guidHex: String, name: String) {
-        writeRaw(Frames.initCommandRequest(PtpIpSession.hexToBytes(guidHex), name), cmdOut!!)
-        val frame = try {
-            withTimeout(operationTimeoutMs.toLong()) { withContext(ioDispatcher) { readFrame(cmdInput!!) } }
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            throw PtpException(PtpErrorCode.INIT_TIMEOUT, "InitCommand 超时")
-        } catch (e: IOException) {
-            throw PtpException(PtpErrorCode.INIT_REJECTED, "InitCommand 连接被关闭: ${e.message}", e)
+    /** 建立命令通道 + 事件通道（并启动事件读循环与 Probe 保活） */
+    private suspend fun openChannels(guidHex: String, name: String) {
+        setState(SessionState.CONNECTING)
+        val cs = connectSocket()
+        cmdSock = cs
+        val cmd = FrameStream(cs)
+        cmdStream = cmd
+        setState(SessionState.INIT)
+        cmd.send(Frames.initCommandRequest(hexToBytes(guidHex), name))
+        val f = cmd.next(6000)
+        if (f.type == PtpIp.InitFail) {
+            destroy()
+            throw PtpException(PtpErrorCode.PAIRING_REQUIRED, "相机拒绝连接(InitFail 0x${Frames.decodeInitFail(f.payload).toString(16)})：未配对或相机不在配对界面")
         }
-        when (frame.type) {
-            PtpIp.InitCommandAck -> {
-                val ack = Frames.decodeInitCommandAck(frame.payload)
-                connectionNumber = ack.connectionNumber
-                cameraName = ack.friendlyName
+        if (f.type != PtpIp.InitCommandAck) {
+            destroy()
+            throw PtpException(PtpErrorCode.PROTOCOL_ERROR, "握手收到意外帧 0x${f.type.toString(16)}")
+        }
+        val ack = Frames.decodeInitCommandAck(f.payload)
+        connectionNumber = ack.connectionNumber
+        cameraName = ack.friendlyName
+        cameraGuid = ack.guid
+
+        // 事件通道（必须在 OpenSession 前建立）
+        val es = connectSocket()
+        evtSock = es
+        val evt = FrameStream(es)
+        evtStream = evt
+        evt.send(Frames.initEventRequest(connectionNumber))
+        val ef = evt.next(3000)
+        if (ef.type != PtpIp.InitEventAck) {
+            destroy()
+            throw PtpException(PtpErrorCode.PROTOCOL_ERROR, "事件通道握手失败 0x${ef.type.toString(16)}")
+        }
+        startEventLoop(evt)
+        startProbeLoop(evt)
+    }
+
+    private fun startEventLoop(evt: FrameStream) {
+        eventJob?.cancel()
+        eventJob = scope.launch {
+            try {
+                while (isActive && !closed.get()) {
+                    val f = try { evt.next(30 * 60 * 1000L) } catch (e: PtpException) { break }
+                    when (f.type) {
+                        PtpIp.ProbeRequest -> runCatching { evt.send(Frames.probeResponse()) }
+                        PtpIp.Event -> _events.tryEmit(Frames.decodeEvent(f.payload))
+                        PtpIp.ProbeResponse, PtpIp.Cancel -> { /* ignore */ }
+                        else -> log("事件通道未知帧 0x${f.type.toString(16)} len=${f.payload.size}")
+                    }
+                }
+            } finally {
+                if (!closed.get()) disconnectFromPeer()
             }
-            PtpIp.InitFail -> throw PtpException(PtpErrorCode.INIT_REJECTED, "InitFail 0x${Frames.decodeInitFail(frame.payload).toString(16)}")
-            else -> throw PtpException(PtpErrorCode.PROTOCOL_ERROR, "握手收到意外帧 0x${frame.type.toString(16)}")
         }
     }
 
-    private suspend fun finishHandshake(guidHex: String) {
-        setState(SessionState.OPENING_SESSION)
-        // 事件通道
-        val evt = Socket()
-        evt.tcpNoDelay = true
+    private fun startProbeLoop(evt: FrameStream) {
+        probeJob?.cancel()
+        probeJob = scope.launch {
+            while (isActive && !closed.get()) {
+                delay(8000)
+                runCatching { evt.send(Frames.probeRequest()) }
+            }
+        }
+    }
+
+    private fun disconnectFromPeer() {
+        if (closed.get()) return
+        if (_state.value == SessionState.DISCONNECTED) return
+        destroy()
+        setState(SessionState.DISCONNECTED)
+    }
+
+    private fun destroy() {
+        closed.set(true)
+        runCatching { eventJob?.cancel() }
+        runCatching { probeJob?.cancel() }
+        eventJob = null; probeJob = null
+        runCatching { cmdStream?.close() }
+        runCatching { evtStream?.close() }
+        runCatching { cmdSock?.close() }
+        runCatching { evtSock?.close() }
+        cmdStream = null; evtStream = null; cmdSock = null; evtSock = null
+    }
+
+    /** 用已配对 GUID 建立会话（READY） */
+    suspend fun connect(guidHex: String): String {
         try {
-            withContext(ioDispatcher) { evt.connect(InetSocketAddress(host, port), connectTimeoutMs) }
+            closed.set(false)
+            openChannels(guidHex, friendlyName)
+            setState(SessionState.OPENING_SESSION)
+            val r = op(Ptp.OpenSession, listOf(1), timeoutMs = 8000)
+            if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.SESSION_OPEN_FAILED, "OpenSession 失败 0x${r.responseCode.toString(16)}")
+            setState(SessionState.READY)
+            log("会话就绪 camera=$cameraName conn=$connectionNumber")
+            return guidHex
         } catch (e: Exception) {
-            runCatching { evt.close() }
-            throw PtpException(PtpErrorCode.CONNECT_FAILED, "事件通道连接失败: ${e.message}", e)
+            destroy()
+            setState(SessionState.DISCONNECTED)
+            throw if (e is PtpException) e else PtpException(PtpErrorCode.UNKNOWN, e.message ?: "连接失败", e)
         }
-        evtSocket = evt
-        evtInput = BufferedInputStream(evt.getInputStream())
-        evtOut = BufferedOutputStream(evt.getOutputStream())
-        writeRaw(Frames.initEventRequest(connectionNumber), evtOut!!)
-        // 两个读循环先启动（事件读循环消费 InitEventAck；握手前再同步读一帧会与读循环竞争）
-        eventJob = scope.launch { eventReadLoop() }
-        readerJob = scope.launch { commandReadLoop() }
-        // OpenSession
-        val sid = (java.util.concurrent.ThreadLocalRandom.current().nextInt(Int.MAX_VALUE) or 1)
-        val r = operation(Ptp.OpenSession, listOf(sid))
-        if (r.responseCode != Ptp.OK) {
-            closeSockets(); setState(SessionState.DISCONNECTED)
-            throw PtpException(PtpErrorCode.SESSION_OPEN_FAILED, "OpenSession 失败 0x${r.responseCode.toString(16)}")
-        }
-        setState(SessionState.READY)
-        log("会话就绪 camera=$cameraName conn=$connectionNumber")
     }
 
-    private suspend fun commandReadLoop() {
-        val input = cmdInput ?: return
+    /** 首次配对（相机需处于「连接到计算机」配对界面），返回相机记住的 GUID */
+    suspend fun pair(guidHex: String): String {
         try {
-            while (!closed.get()) {
-                val f = readFrame(input)
-                val p = pending
-                when (f.type) {
-                    PtpIp.OperationResponse -> {
-                        val r = Frames.decodeOperationResponse(f.payload)
-                        if (p != null && r.transactionId == p.transactionId) {
-                            p.result.trySend(ResponseResult(r.responseCode, r.params, p.data.toByteArray(), p.startTotal))
-                        }
-                    }
-                    PtpIp.StartData -> {
-                        val (total, t) = Frames.decodeStartData(f.payload)
-                        if (p != null && t == p.transactionId) { p.startTotal = total; p.data.reset() }
-                    }
-                    PtpIp.Data -> {
-                        val (t, d) = Frames.decodeData(f.payload)
-                        if (p != null && t == p.transactionId) {
-                            p.data.write(d)
-                            p.onData?.invoke(d, p.data.size(), p.startTotal)
-                        }
-                    }
-                    PtpIp.EndData -> { /* 之后紧跟 OperationResponse 结算 */ }
-                    else -> log("命令通道未知帧 0x${f.type.toString(16)} hex=${f.payload.toHex().take(64)}")
-                }
-            }
-        } catch (e: Throwable) {
-            if (!closed.get()) {
-                log("命令通道读循环结束: ${e.message}")
-                pending?.result?.trySend(PtpException(PtpErrorCode.SESSION_DISCONNECTED, "命令通道已关闭", e))
-                setState(SessionState.DISCONNECTED)
-            }
+            closed.set(false)
+            setState(SessionState.PAIRING)
+            openChannels(guidHex, friendlyName)
+            runCatching { op(Ptp.GetDeviceInfo, emptyList(), timeoutMs = 5000) }
+            val r = op(Ptp.OpenSession, listOf(1), timeoutMs = 8000)
+            if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PAIRING_FAILED, "OpenSession 失败 0x${r.responseCode.toString(16)}")
+            op(Ptp.PairRequest, emptyList(), timeoutMs = 10000)          // 0x952B：相机屏幕显示 PIN
+            val confirm = op(Ptp.PairConfirm, listOf(Ptp.OK), timeoutMs = 10000) // 0x935A(0x2001)：相机记住 GUID
+            if (confirm.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PAIRING_FAILED, "相机拒绝配对 0x${confirm.responseCode.toString(16)}")
+            runCatching { op(Ptp.CloseSession, emptyList(), timeoutMs = 2000) }
+            destroy()
+            setState(SessionState.DISCONNECTED)
+            return guidHex
+        } catch (e: Exception) {
+            destroy()
+            setState(SessionState.DISCONNECTED)
+            if (e is PtpException) throw e
+            throw PtpException(PtpErrorCode.PAIRING_FAILED, e.message ?: "配对失败", e)
         }
     }
 
-    private suspend fun eventReadLoop() {
-        val input = evtInput ?: return
-        try {
-            while (!closed.get()) {
-                val f = readFrame(input)
-                when (f.type) {
-                    PtpIp.Event -> _events.tryEmit(Frames.decodeEvent(f.payload))
-                    PtpIp.InitEventAck -> { /* 已在握手阶段处理 */ }
-                    else -> log("事件通道未知帧 0x${f.type.toString(16)} hex=${f.payload.toHex().take(64)}")
-                }
-            }
-        } catch (e: Throwable) {
-            if (!closed.get()) {
-                log("事件通道读循环结束: ${e.message}")
-                setState(SessionState.DISCONNECTED)
-            }
-        }
-    }
-
-    /**
-     * 发送一条命令并等待最终响应；每相机命令经 cmdMutex 串行化。
-     * onData 在 IO 线程回调（快速处理，不要阻塞）。
-     */
-    suspend fun operation(
+    /** 发送一条命令并等待最终响应（命令通道串行） */
+    suspend fun op(
         opcode: Int,
         params: List<Int> = emptyList(),
         timeoutMs: Int = operationTimeoutMs,
         onData: ((ByteArray, Int, Int) -> Unit)? = null,
     ): ResponseResult {
-        cmdMutex.lock()
+        opMutex.lock()
         try {
-            if (cmdSocket == null) throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "未连接")
-            val p = Pending(tx++, onData)
-            pending = p
-            try {
-                writeRaw(Frames.operationRequest(opcode, p.transactionId, params), cmdOut!!)
-                val res = try {
-                    withTimeout(timeoutMs.toLong()) { p.result.receive() }
-                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    throw PtpException(PtpErrorCode.OPERATION_TIMEOUT, "操作 0x${opcode.toString(16)} 超时(${timeoutMs}ms)")
+            val cmd = cmdStream ?: throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "未连接")
+            val myTx = tx++
+            cmd.send(Frames.operationRequest(opcode, myTx, params))
+            var data = java.io.ByteArrayOutputStream()
+            var startTotal = -1
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (true) {
+                val remain = (deadline - System.currentTimeMillis()).coerceAtLeast(200)
+                val f = try {
+                    cmd.next(remain)
+                } catch (e: PtpException) {
+                    if (e.code == PtpErrorCode.OPERATION_TIMEOUT) throw PtpException(PtpErrorCode.OPERATION_TIMEOUT, "操作 0x${opcode.toString(16)} 超时(${timeoutMs}ms)")
+                    throw e
                 }
-                if (res is Throwable) throw res
-                return res as ResponseResult
-            } finally {
-                pending = null
+                when (f.type) {
+                    PtpIp.StartData -> {
+                        val (t, total) = Frames.decodeStartData(f.payload)
+                        if (t == myTx) startTotal = total
+                    }
+                    PtpIp.Data, PtpIp.EndData -> {
+                        val (t, d) = if (f.type == PtpIp.Data) Frames.decodeData(f.payload) else Frames.decodeEndData(f.payload)
+                        if (t == myTx && d.isNotEmpty()) {
+                            data.write(d)
+                            onData?.invoke(d, data.size(), startTotal)
+                        }
+                    }
+                    PtpIp.OperationResponse -> {
+                        val r = Frames.decodeOperationResponse(f.payload)
+                        if (r.transactionId != myTx) continue
+                        return ResponseResult(r.responseCode, r.params, data.toByteArray(), startTotal)
+                    }
+                    PtpIp.ProbeRequest -> runCatching { cmd.send(Frames.probeResponse()) }
+                    PtpIp.ProbeResponse, PtpIp.Cancel -> { /* ignore */ }
+                    else -> log("命令通道未知帧 0x${f.type.toString(16)} len=${f.payload.size}")
+                }
             }
         } finally {
-            cmdMutex.unlock()
+            opMutex.unlock()
         }
     }
 
-    private fun writeRaw(bytes: ByteArray, out: BufferedOutputStream) {
+    suspend fun close() {
         try {
-            synchronized(writeLock) { out.write(bytes); out.flush() }
-        } catch (e: IOException) {
-            throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "写入失败: ${e.message}", e)
+            if (state.value == SessionState.READY) {
+                withTimeoutOrNull(1500) { op(Ptp.CloseSession, emptyList(), timeoutMs = 1500) }
+            }
+        } catch (_: Exception) {
+        } finally {
+            destroy()
+            setState(SessionState.DISCONNECTED)
         }
-    }
-
-    private fun readFrame(input: BufferedInputStream): Frame {
-        val header = ByteArray(8)
-        var got = 0
-        while (got < 8) {
-            val n = input.read(header, got, 8 - got)
-            if (n < 0) throw IOException("对端关闭连接")
-            got += n
-        }
-        val len = Buf.readU32(header, 0)
-        if (len < 8 || len > 64 * 1024 * 1024) throw IOException("非法帧长度 $len")
-        val payload = ByteArray(len - 8)
-        var p = 0
-        while (p < payload.size) {
-            val n = input.read(payload, p, payload.size - p)
-            if (n < 0) throw IOException("对端关闭连接")
-            p += n
-        }
-        return Frame(Buf.readU32(header, 4), payload)
     }
 
     // ---------- 高层操作 ----------
-    suspend fun getObjectHandles(storageId: Int = -1, format: Int = 0, parent: Int = 0): List<Int> {
-        val r = operation(Ptp.GetObjectHandles, listOf(storageId, format, parent))
-        if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PTP_ERROR, "GetObjectHandles 失败 0x${r.responseCode.toString(16)}")
-        val out = ArrayList<Int>()
-        var off = 0
-        while (off + 4 <= r.data.size) { out += Buf.readU32(r.data, off); off += 4 }
-        return out
-    }
-
-    /** 返回 null 表示未就绪（InvalidObjectHandle / 大小为 0） */
+    /** GetObjectInfo：仅对已解锁（0x9010 交出）的对象有效；失败/未就绪返回 null */
     suspend fun getObjectInfo(handle: Int): ObjectInfo? {
-        val r = operation(Ptp.GetObjectInfo, listOf(handle))
-        if (r.responseCode != Ptp.OK) return null
-        val info = runCatching { parseObjectInfo(r.data) }.getOrNull() ?: return null
-        return if (info.size <= 0) null else info
-    }
-
-    /** 读取设备信息（型号/序列号），填充 cameraName/cameraSerial */
-    suspend fun getDeviceInfo() {
-        val r = operation(Ptp.GetDeviceInfo)
-        if (r.responseCode != Ptp.OK) return
-        // 载荷：u16 standardVersion，PTP string vendor，PTP string model，PTP string serial（长度不足时容忍缺失）
-        var off = 2
-        fun next(): String { val (s, n) = Buf.decodePtpString(r.data, off); off = n; return s }
-        val vendor = next()
-        val model = next()
-        val serial = next()
-        // 兼容两种布局：vendor+model（真实相机）或只有 model（简化的 Fake）
-        val isVendor = vendor.contains("nikon", ignoreCase = true) || vendor.contains("canon", ignoreCase = true) ||
-            vendor.contains("sony", ignoreCase = true) || vendor.contains("fuji", ignoreCase = true)
-        if (isVendor) {
-            cameraModel = model
-            if (model.isNotEmpty()) cameraName = model
-            cameraSerial = serial
-        } else {
-            // vendor 字段其实是型号（例如 "Nikon Z6II"），model 字段是序列号
-            cameraModel = vendor
-            if (vendor.isNotEmpty()) cameraName = vendor
-            cameraSerial = model
-            cameraSerial = if (model.isNotEmpty()) model else serial
+        return try {
+            val r = op(Ptp.GetObjectInfo, listOf(handle))
+            if (r.responseCode != Ptp.OK || r.data.size < 54) null
+            else parseObjectInfo(r.data).let { if (it.size <= 0) null else it }
+        } catch (e: PtpException) {
+            if (e.code == PtpErrorCode.SESSION_DISCONNECTED) throw e
+            null
         }
     }
 
-    /** 分块下载对象：数据阶段经 onData 回调，返回最终 OperationResponse */
-    suspend fun getObject(handle: Int, timeoutMs: Int = 120000, onChunk: (ByteArray, Int, Int) -> Unit): ResponseResult {
-        val r = operation(Ptp.GetObject, listOf(handle), timeoutMs) { chunk, received, total -> onChunk(chunk, received, total) }
-        if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PTP_ERROR, "GetObject 失败 0x${r.responseCode.toString(16)}")
-        return r
+    /** 0x9010 NEXT_TRANSFER：取自动发送队列最早一项（阻塞直到有文件入队或超时）；队列空/忙返回 null */
+    suspend fun nextTransfer(timeoutMs: Int = 60000): NextTransferRecord? {
+        val r = op(Ptp.NextTransfer, listOf(Ptp.OK), timeoutMs = timeoutMs)
+        if (r.responseCode != Ptp.OK) return null
+        return parseNextTransferRecord(r.data)
     }
 
-    /** Nikon GetEvent 轮询：事件经事件通道异步到达，本调用只等命令响应 */
-    suspend fun pollEvents(timeoutMs: Int = 2000) {
-        val r = operation(Ptp.NikonGetEvent, listOf(), timeoutMs)
-        if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PTP_ERROR, "GetEvent 失败 0x${r.responseCode.toString(16)}")
+    /** 0x101B GetPartialObject：按偏移读取已解锁对象的字节 */
+    suspend fun getPartialObject(handle: Int, offset: Int, size: Int, timeoutMs: Int = 30000): ByteArray {
+        val r = op(Ptp.GetPartialObject, listOf(handle, offset, size), timeoutMs = timeoutMs)
+        if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.PTP_ERROR, "GetPartialObject 失败 0x${r.responseCode.toString(16)}")
+        return r.data
     }
 
-    private fun closeSockets() {
-        closed.set(true)
-        runCatching { cmdSocket?.close() }
-        runCatching { evtSocket?.close() }
-        cmdSocket = null; evtSocket = null
-        cmdInput = null; evtInput = null; cmdOut = null; evtOut = null
-        readerJob?.cancel(); readerJob = null
-        eventJob?.cancel(); eventJob = null
-        pending?.result?.trySend(PtpException(PtpErrorCode.SESSION_DISCONNECTED, "会话关闭"))
-        pending = null
-    }
-
-    /** 断开：直接销毁 socket（不发 CloseSession，避免与下一次 connect 竞争） */
-    suspend fun disconnect() {
-        closeSockets()
-        setState(SessionState.DISCONNECTED)
+    /** 0x90C7 GetEvent 轮询：返回事件列表（事件也会走事件通道，上层按 handle 去重） */
+    suspend fun pollEvents(): List<EventItem> {
+        return try {
+            val r = op(Ptp.GetEvent, emptyList(), timeoutMs = 3000)
+            if (r.responseCode != Ptp.OK) emptyList() else parseEventList(r.data)
+        } catch (e: PtpException) {
+            if (e.code == PtpErrorCode.SESSION_DISCONNECTED) throw e
+            emptyList()
+        }
     }
 
     companion object {
@@ -397,5 +371,9 @@ class PtpIpSession(
             return ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
         }
         fun bytesToHex(b: ByteArray): String = b.toHex()
+        fun randomGuidHex(): String {
+            val r = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+            return Frames.newGuid(r).toHex()
+        }
     }
 }

@@ -21,6 +21,7 @@ data class AppSettings(
     val objectNotReadyRetries: Int = 6,
     val objectNotReadyBackoffMs: Int = 400,
     val transferTimeoutMs: Int = 120000,
+    val chunkBytes: Int = 1024 * 1024,
     val autoPullDefault: Boolean = true,
 )
 

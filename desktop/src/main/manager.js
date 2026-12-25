@@ -2,30 +2,33 @@
 /**
  * NikonMultiPull 桌面端服务（Electron 主进程与 CLI 共用，不依赖 Electron）。
  *
- * 职责：
- *  - 管理多台相机（每台一个 Actor：连接/配对/事件轮询/对账/下载队列）
- *  - 全局 Semaphore 限制并发下载（默认 4）
- *  - 去重（cameraId|handle|filename|size）、命名（不可覆盖）、.part 续传
- *  - 持久化：state.json（相机 profile + 传输记录）
+ * 基于实测的 Z6III PTP/IP 协议（小端）：
+ *  - 连接：InitCommandRequest(持久化 GUID) → InitCommandAck → 事件通道 → OpenSession
+ *  - 配对：0x952B → 0x935A(0x2001)（PIN 显示在相机屏幕上，不经网络传输）
+ *  - 下载："连接到计算机" + 自动发送 模式；ObjectAdded 事件提示 → 0x9010(NEXT_TRANSFER) 取队首 →
+ *          0x1008 GetObjectInfo → 0x101B GetPartialObject 按偏移分块 → .part 续传 → 原子重命名
+ *  - 去重（cameraId|handle|filename|size）、命名冲突 _1/_2、全局并发 Semaphore、断线退避重连
  */
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { PtpIpSession } = require('../ptpip/session');
 const F = require('../ptpip/frames');
 const N = require('../ptpip/naming');
-const D = require('../ptpip/downloader');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const { PTP } = F;
 
 const DEFAULT_SETTINGS = {
   pollIntervalMs: 500,
-  reconcileIntervalMs: 30000,
+  reconcileIntervalMs: 30000, // 仅保留配置项（Connect to PC 模式下卡片浏览被相机禁止，不再周期对账）
   downloadConcurrency: 4,
   saveDir: '',
   cameraPort: 15740,
-  transferTimeoutMs: 120000,
-  objectNotReadyRetries: 6,
+  transferTimeoutMs: 30000,
+  chunkBytes: 1024 * 1024,
+  objectNotReadyRetries: 8,
   objectNotReadyBackoffMs: 400,
   reconnectBackoffMs: [1000, 2000, 5000, 10000],
 };
@@ -35,7 +38,7 @@ class Semaphore {
   setMax(n) { this.max = Math.max(1, n | 0); this._next(); }
   acquire() {
     return new Promise((resolve) => {
-      const tryRun = () => { if (this.active < this.max) { this.active++; resolve(() => { this.active--; this._next(); }); } else this.queue.push(tryRun); };
+      const tryRun = () => { if (this.active < this.max) { this.active++; resolve(() => { this.active--; this._next(); }); } };
       this.queue.push(tryRun); this._next();
     });
   }
@@ -48,33 +51,29 @@ class CameraActor {
     this.profile = profile; // {id, name, serial, model, host, port, guidHex, paired, autoPull, lastOnlineAt, lastError}
     this.state = profile.paired ? 'OFFLINE' : 'UNPAIRED';
     this.session = null;
-    this.events = [];       // 最近事件缓存
-    this.pending = new Map(); // handle -> {filename, size, fails} 待下载对象
     this.seenHandles = new Set();
+    this.pendingHints = 0;      // ObjectAdded 提示计数（尚未取走的自动发送队列项）
+    this.retryHandles = [];     // 手动重试的 handle
     this.pollTimer = null;
-    this.reconcileTimer = null;
     this.connectTimer = null;
-    this.downloading = false;
+    this.workerRunning = false;
     this.stats = { downloaded: 0, failed: 0, retries: 0, lastPhoto: null };
     this.lastError = null;
     this.stopped = true;
     this.backoffIdx = 0;
-    this.pairing = null; // {pin, resolve, reject}
   }
 
   log(level, msg, extra) { this.manager.log(level, `[cam ${this.profile.name || this.profile.id}] ${msg}`, extra); }
-  emitState() {
-    this.manager.emit('state');
-    this.manager.broadcast?.();
-  }
+
+  emitState() { this.manager.emit('state'); }
 
   setState(s, error) {
-    if (this.state !== s) { this.state = s; }
+    if (this.state !== s) this.state = s;
     if (error !== undefined) { this.lastError = error; this.profile.lastError = error; }
     this.emitState();
   }
 
-  /** 启动 Actor：有 GUID 自动连接；首次需 PIN */
+  /** 启动 Actor：有 GUID 自动连接；首次需在相机配对界面点"配对" */
   start() {
     this.stopped = false;
     if (this.profile.paired && this.profile.guidHex) this._scheduleConnect(0);
@@ -83,258 +82,279 @@ class CameraActor {
 
   stop() {
     this.stopped = true;
-    clearTimeout(this.connectTimer); clearTimeout(this.pollTimer); clearInterval(this.reconcileTimer);
-    this.connectTimer = this.pollTimer = this.reconcileTimer = null;
-    if (this.session) { const s = this.session; this.session = null; try { s.shutdown(); } catch {} }
+    clearTimeout(this.connectTimer); clearTimeout(this.pollTimer);
+    this.connectTimer = this.pollTimer = null;
+    const s = this.session;
+    this.session = null;
+    if (s) { s.onDisconnect = null; s.onEvent = null; try { s.close(); } catch { /* ignore */ } }
     this.setState('OFFLINE');
   }
 
   _scheduleConnect(delay) {
     if (this.stopped) return;
     clearTimeout(this.connectTimer);
-    this.connectTimer = setTimeout(() => { this.connectTimer = null; this._connectNow().catch(() => {}); }, delay);
+    this.connectTimer = setTimeout(() => { this.connectTimer = null; this._connectSaved().catch(() => {}); }, delay);
   }
 
-  async _connectNow() {
-    if (this.stopped || this.state === 'READY' || this.state === 'CONNECTING') return;
+  async connectSaved() {
+    if (this.stopped) return;
+    const s = this.manager.settings;
+    const port = this.profile.port || s.cameraPort;
     this.setState('CONNECTING');
-    const session = new PtpIpSession({ host: this.profile.host, port: this.profile.port || this.manager.settings.cameraPort, log: (...a) => this.log('debug', a.join(' ')) });
+    const session = new PtpIpSession({ host: this.profile.host, port, log: (m) => this.log('debug', m) });
     session.onEvent = (ev) => this._onEvent(ev);
-    session.onDisconnect = (err) => this._onDisconnect(err);
+    session.onDisconnect = (err) => {
+      if (this.session !== session) return;
+      this.session = null;
+      clearTimeout(this.pollTimer);
+      this.log('warn', `会话断开: ${err.message}`);
+      this.setState('OFFLINE', err.message);
+      const delays = this.manager.settings.reconnectBackoffMs;
+      const d = delays[Math.min(this.backoffIdx, delays.length - 1)];
+      this.backoffIdx++;
+      this._scheduleConnect(d);
+    };
     try {
-      const r = await session.connect({ guidHex: this.profile.guidHex });
-      if (this.stopped) { await session.shutdown(); return; }
+      const r = await session.connect(this.profile.guidHex);
+      if (this.stopped) { await session.close(); return; }
       this.session = session;
-      this.profile.cameraName = r.friendlyName || this.profile.name;
+      this.profile.cameraName = r.cameraName || this.profile.name;
       this.profile.lastOnlineAt = Date.now();
       this.profile.lastError = null;
       this.backoffIdx = 0;
       this.setState('ONLINE');
-      this._startLoops();
-      // 上线后对账一次，补拉离线期间的新对象
-      this.reconcile().catch((e) => this.log('warn', `首次对账失败: ${e.message}`));
+      this.log('info', `已连接 ${r.cameraName}（GUID ${this.profile.guidHex.slice(0, 8)}…）`);
+      this._startPolling(session);
+      this._kickWorker();
     } catch (e) {
-      try { await session.shutdown(); } catch {}
+      try { await session.close(); } catch { /* ignore */ }
       this.session = null;
       this.profile.lastError = e.message;
       this.setState('OFFLINE', e.message);
       const delays = this.manager.settings.reconnectBackoffMs;
       const d = delays[Math.min(this.backoffIdx, delays.length - 1)];
       this.backoffIdx++;
-      this.log('info', `连接失败(${e.code})，${d}ms 后重试`);
+      this.log('info', `连接失败(${e.code || ''})，${d}ms 后重试`);
       this._scheduleConnect(d);
     }
   }
 
-  /** 手动配对：用 PIN 走配对流程，成功后持久化 GUID */
-  async pair(pin) {
+  _connectSaved() { return this.connectSaved(); }
+
+  /**
+   * 首次配对（相机需停留在「连接到计算机」的配对界面，屏幕会显示 PIN）：
+   * 用新 GUID 走 InitCommand → GetDeviceInfo → OpenSession → 0x952B → 0x935A(0x2001) → CloseSession，
+   * 成功后持久化 GUID 并立即连接。
+   */
+  async pair() {
+    const s = this.manager.settings;
+    const port = this.profile.port || s.cameraPort;
     this.setState('PAIRING');
-    const session = new PtpIpSession({ host: this.profile.host, port: this.profile.port || this.manager.settings.cameraPort, log: (...a) => this.log('debug', a.join(' ')) });
-    session.onEvent = (ev) => this._onEvent(ev);
-    session.onDisconnect = (err) => this._onDisconnect(err);
+    const guidHex = F.randomGuid().toString('hex');
+    const session = new PtpIpSession({ host: this.profile.host, port, log: (m) => this.log('debug', m) });
     try {
-      const r = await session.connect({ pin: String(pin), friendlyName: 'NikonMultiPull' });
-      this.session = session;
-      this.profile.guidHex = r.guidHex;
+      const r = await session.pair(guidHex);
+      this.profile.guidHex = guidHex;
       this.profile.paired = true;
-      this.profile.cameraName = r.friendlyName || this.profile.name;
+      if (r.cameraName) this.profile.cameraName = r.cameraName;
       this.profile.lastOnlineAt = Date.now();
       this.profile.lastError = null;
       this.profile.autoPull = this.profile.autoPull !== false;
-      this.backoffIdx = 0;
       this.manager.save();
-      this.setState('ONLINE');
-      this._startLoops();
-      this.reconcile().catch((e) => this.log('warn', `首次对账失败: ${e.message}`));
-      return r;
+      this.log('info', `配对成功，GUID=${guidHex.slice(0, 8)}…（相机已记住本机）`);
+      // 配对完成后相机可能会短暂拒绝连接，稍等后连接
+      await sleep(500);
+      this.stopped = false;
+      await this.connectSaved();
+      return { guidHex, cameraName: this.profile.cameraName };
     } catch (e) {
-      try { await session.shutdown(); } catch {}
-      this.session = null;
+      try { await session.close(); } catch { /* ignore */ }
       this.setState('UNPAIRED', e.message);
       throw e;
     }
   }
 
-  _onDisconnect(err) {
-    this.session = null;
-    clearTimeout(this.pollTimer); clearInterval(this.reconcileTimer);
-    this.pollTimer = this.reconcileTimer = null;
-    if (this.stopped) return;
-    this.log('warn', `会话断开: ${err.message}`);
-    this.setState('OFFLINE', err.message);
-    const delays = this.manager.settings.reconnectBackoffMs;
-    const d = delays[Math.min(this.backoffIdx, delays.length - 1)];
-    this.backoffIdx++;
-    this._scheduleConnect(d);
-  }
-
-  _startLoops() {
-    clearTimeout(this.pollTimer); clearInterval(this.reconcileTimer);
-    // 事件轮询：默认 500ms；单次调用超时 2s（相机无事件时 GetEvent 可阻塞至超时）
-    const poll = async () => {
-      if (this.stopped || !this.session) return;
-      try {
-        await this.session.pollEvents(Math.max(1500, this.manager.settings.pollIntervalMs * 3));
-      } catch (e) {
-        this.log('warn', `GetEvent 失败: ${e.code || ''} ${e.message}`);
-      }
-      if (this.stopped || !this.session) return;
-      this.pollTimer = setTimeout(poll, this.manager.settings.pollIntervalMs);
-    };
-    poll();
-    this.reconcileTimer = setInterval(() => { this.reconcile().catch((e) => this.log('warn', `对账失败: ${e.message}`)); }, this.manager.settings.reconcileIntervalMs);
-  }
-
-  async _onEvent(ev) {
-    this.events.push({ at: Date.now(), eventCode: ev.eventCode, params: ev.params });
-    if (this.events.length > 200) this.events.shift();
+  _onEvent(ev) {
     this.manager.emit('event', { cameraId: this.profile.id, ...ev });
-    if (ev.eventCode === F.PTP.ObjectAdded) {
+    if (ev.eventCode === PTP.ObjectAdded) {
       const handle = ev.params[0];
       if (handle == null) return;
-      this._queueHandle(handle);
-    } else if (ev.eventCode !== F.PTP.ObjectAdded) {
-      // 未知/非 ObjectAdded 事件：仅记录，不猜测字段
-      this.log('info', `事件 0x${ev.eventCode.toString(16)} params=${JSON.stringify(ev.params)}`);
+      if (!this.seenHandles.has(handle)) {
+        this.seenHandles.add(handle);
+        this.pendingHints++;
+        this.log('debug', `ObjectAdded handle=0x${Number(handle).toString(16)}（待取队列 ${this.pendingHints}）`);
+        this.emitState();
+        this._kickWorker();
+      }
+    } else {
+      this.log('debug', `事件 0x${Number(ev.eventCode).toString(16)} params=${JSON.stringify(ev.params)}`);
     }
   }
 
-  _queueHandle(handle, knownInfo) {
-    if (this.seenHandles.has(handle)) {
-      // 重复事件：只有之前未成功且已从 pending 移除的才会重新入队
-      if (!this.pending.has(handle)) this.log('debug', `忽略重复 ObjectAdded handle=${handle}`);
-      return;
-    }
-    this.seenHandles.add(handle);
-    this.pending.set(handle, { filename: knownInfo?.filename, size: knownInfo?.size, fails: 0 });
-    this.manager.emit('state');
-    this.manager.scheduleDownload(this);
-  }
-
-  /** 对账：枚举句柄，补漏 ObjectAdded 丢失的对象 */
-  async reconcile() {
-    if (!this.session || this.stopped) return;
-    const handles = await this.session.getObjectHandles();
-    for (const h of handles) {
-      if (!this.seenHandles.has(h)) this._queueHandle(h);
-    }
-    // 清理已移动的对象
-    for (const h of [...this.seenHandles]) {
-      if (!handles.includes(h) && !this.pending.has(h)) this.seenHandles.delete(h);
-    }
-    this.manager.emit('state');
-  }
-
-  /** 处理 pending 队列中的一个对象（带对象未就绪退避重试） */
-  async processOne() {
-    if (this.stopped || this.downloading || !this.session || !this.manager.settings) return null;
-    const it = this.pending.entries().next();
-    if (it.done) return null;
-    const [handle, meta] = it.value;
-    this.downloading = true;
-    try {
-      const ready = await this._waitObjectReady(handle, meta);
-      if (!ready) {
-        // 达到重试上限
-        this.pending.delete(handle);
-        this.stats.failed++;
-        const rec = this.manager.newRecord(this, handle, meta.filename || `handle-${handle}`, 0);
-        rec.status = 'FAILED';
-        rec.error = 'OBJECT_NOT_READY';
-        this.manager.records.set(rec.dedupeKey, rec);
-        this.manager.save();
-        this.setState(this.state, '对象长时间未就绪');
-        return null;
-      }
-      const { info } = ready;
-      const dedupeKey = N.dedupeKey({ cameraId: this.profile.id, handle, filename: info.filename, size: info.size });
-      const existing = [...this.manager.records.values()].find((r) => r.dedupeKey === dedupeKey);
-      if (existing && existing.status === 'DONE' && fs.existsSync(existing.finalPath)) {
-        this.pending.delete(handle);
-        return null; // 去重：已下载
-      }
-      const rec = existing || this.manager.newRecord(this, handle, info.filename, info.size);
-      rec.dedupeKey = dedupeKey;
-      rec.status = 'DOWNLOADING';
-      rec.error = null;
-      rec.updatedAt = Date.now();
-      if (!(existing && existing.finalPath)) {
-        const target = N.targetRelPath({ id: this.profile.id, name: this.profile.cameraName || this.profile.name, serial: this.profile.serial || this.profile.id }, { filename: info.filename, size: info.size }, Date.now(), (rel) => this.manager.existsFileOrRecord(rel, dedupeKey));
-        rec.finalPath = target.relPath;
-        rec.suffix = target.suffix;
-      }
-      this.manager.records.set(dedupeKey, rec);
-      this.manager.save();
-      this.manager.emit('state');
-      this.setState('DOWNLOADING');
-
-      const destAbs = path.join(this.manager.saveDir(), rec.finalPath);
-      const partAbs = `${destAbs}.part`;
-      rec.tempPath = partAbs;
-      this.manager.emit('state');
-
-      let bytes = 0;
-      const res = await D.downloadToFile({
-        destAbs, size: info.size,
-        fetch: async (onChunk) => this.session.getObject(handle, { onChunk, timeoutMs: this.manager.settings.transferTimeoutMs }),
-        onProgress: (written, total) => {
-          bytes = written;
-          rec.bytes = written; rec.size = total;
-          this.manager.emit('progress', { dedupeKey, written, total });
-        },
-      });
-      rec.status = 'DONE';
-      rec.size = res.size;
-      rec.sha256 = res.sha256;
-      rec.bytes = res.size;
-      rec.error = null;
-      rec.updatedAt = Date.now();
-      rec.finishedAt = Date.now();
-      this.pending.delete(handle);
-      this.stats.downloaded++;
-      this.stats.lastPhoto = { dedupeKey, finalPath: rec.finalPath, filename: info.filename, at: Date.now(), size: res.size };
-      this.manager.save();
-      this.manager.emit('state');
-      this.setState('ONLINE');
-      return rec;
-    } catch (e) {
-      // 下载失败：保留记录与 .part，用于续传/重试
-      const key = [...this.manager.records.entries()].find(([, r]) => r.handle === handle && r.cameraId === this.profile.id)?.[0];
-      if (key) {
-        const rec = this.manager.records.get(key);
-        rec.attempts = (rec.attempts || 0) + 1;
-        rec.error = `${e.code || 'ERROR'}: ${e.message}`;
-        rec.status = e.code === 'DOWNLOAD_INTERRUPTED' || e.code === 'SESSION_DISCONNECTED' ? 'PAUSED' : 'FAILED';
-        rec.updatedAt = Date.now();
-        if (rec.attempts >= 6) { rec.status = 'FAILED'; this.pending.delete(handle); }
-      }
-      this.stats.retries++;
-      this.manager.save();
-      this.manager.emit('state');
-      this.setState(this.session ? 'ONLINE' : 'OFFLINE', `${e.code || 'ERROR'}: ${e.message}`);
-      return null;
-    } finally {
-      this.downloading = false;
-    }
-  }
-
-  async _waitObjectReady(handle, meta) {
-    const maxRetries = this.manager.settings.objectNotReadyRetries;
-    for (let i = 0; i <= maxRetries; i++) {
-      if (!this.session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
+  _startPolling(session) {
+    clearTimeout(this.pollTimer);
+    const tick = async () => {
+      if (this.stopped || this.session !== session) return;
       try {
-        const r = await this.session.getObjectInfo(handle);
-        if (r.ready) return r;
-      } catch (e) {
-        if (e.code === 'TIMEOUT') { /* 相机忙，重试 */ } else throw e;
+        const events = await session.pollEvents();
+        for (const ev of events) this._onEvent(ev);
+      } catch { /* 断线由 onDisconnect 处理 */ }
+      if (this.stopped || this.session !== session) return;
+      this.pollTimer = setTimeout(tick, this.manager.settings.pollIntervalMs);
+    };
+    tick();
+  }
+
+  _kickWorker() {
+    if (this.workerRunning || this.stopped) return;
+    this.workerRunning = true;
+    this._workerLoop().catch((e) => this.log('error', `worker 异常: ${e.stack || e}`)).finally(() => { this.workerRunning = false; });
+  }
+
+  /** 传输 worker：处理手动重试队列；或按 ObjectAdded 提示调用 0x9010 取自动发送队列 */
+  async _workerLoop() {
+    while (!this.stopped && this.session) {
+      const session = this.session;
+      if (!session) break;
+      if (this.retryHandles.length) {
+        const handle = this.retryHandles.shift();
+        await this._downloadByHandle(session, handle, null).catch((e) => this.log('warn', `重试 handle 0x${handle.toString(16)} 失败: ${e.message}`));
+        continue;
       }
-      meta.fails = i + 1;
-      if (i < maxRetries) {
-        const backoff = this.manager.settings.objectNotReadyBackoffMs * Math.pow(2, Math.min(i, 5));
-        await new Promise((res) => setTimeout(res, backoff));
+      if (this.pendingHints <= 0) break;
+      this.pendingHints--;
+      this.emitState();
+      let rec = null;
+      try {
+        rec = await session.nextTransfer({ timeoutMs: Math.max(20000, this.manager.settings.transferTimeoutMs * 2) });
+      } catch (e) {
+        if (e.code === 'SESSION_DISCONNECTED') break;
+        this.log('warn', `0x9010 失败: ${e.message}`);
+        if (e.code === 'OPERATION_TIMEOUT') break; // 命令通道可能已失步，等待重连
+        continue;
+      }
+      if (!rec) { this.log('debug', '0x9010 未取到队列项（相机忙/空）'); continue; }
+      this.log('info', `自动发送队列：${rec.path}（handle=0x${Number(rec.handle).toString(16)}，${rec.size} 字节）`);
+      try {
+        await this._downloadByHandle(session, rec.handle, rec);
+      } catch (e) {
+        this.log('warn', `下载 ${rec.path} 失败: ${e.code || ''} ${e.message}`);
+        if (this.session !== session) break;
       }
     }
-    return null;
+    if (this.session && !this.stopped) this.emitState();
+  }
+
+  /** 按 handle 下载（先 GetObjectInfo；未就绪退避重试；0x101B 分块 + .part 续传） */
+  async _downloadByHandle(session, handle, queueRecord) {
+    const s = this.manager.settings;
+    // 1) GetObjectInfo（未就绪时退避重试）
+    let info = null;
+    const maxRetry = s.objectNotReadyRetries;
+    for (let i = 0; i <= maxRetry; i++) {
+      if (this.stopped || this.session !== session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
+      info = await session.getObjectInfo(handle);
+      if (info) break;
+      if (i < maxRetry) await sleep(Math.min(8000, s.objectNotReadyBackoffMs * Math.pow(2, Math.min(i, 5))));
+    }
+    if (!info) {
+      const filename = queueRecord?.filename || `handle-${handle}`;
+      const key = N.dedupeKey({ cameraId: this.profile.id, handle, filename, size: queueRecord?.size || 0 });
+      if (!this.manager.records.has(key)) {
+        const rec = this.manager.newRecord(this, handle, filename, queueRecord?.size || 0);
+        rec.status = 'FAILED'; rec.error = 'OBJECT_NOT_READY';
+        this.manager.records.set(key, rec);
+        this.manager.save(); this.emitState();
+      }
+      this.stats.failed++;
+      this.setState(this.session ? 'ONLINE' : 'OFFLINE', '对象长时间未就绪');
+      return null;
+    }
+    const filename = info.filename || queueRecord?.filename || `handle-${handle}`;
+    const size = info.size || queueRecord?.size || 0;
+    const cameraId = this.profile.id;
+    const key = N.dedupeKey({ cameraId, handle, filename, size });
+    const existing = this.manager.records.get(key);
+    if (existing && existing.status === 'DONE' && existing.finalPath && fs.existsSync(path.join(this.manager.saveDir(), existing.finalPath))) {
+      this.log('debug', `去重：已下载 ${filename}`);
+      return existing;
+    }
+    const cameraName = session.cameraName || this.profile.cameraName || this.profile.name;
+    let rec = existing || this.manager.newRecord(this, handle, filename, size);
+    rec.dedupeKey = key;
+    rec.status = 'DOWNLOADING';
+    rec.error = null;
+    rec.updatedAt = Date.now();
+    if (!rec.finalPath) {
+      const target = N.targetRelPath(
+        { id: this.profile.id, name: cameraName, serial: this.profile.serial || this.profile.id },
+        { filename, size }, Date.now(),
+        (rel) => this.manager.existsFileOrRecord(rel, key),
+      );
+      rec.finalPath = target.relPath;
+    }
+    this.manager.records.set(key, rec);
+    this.manager.save();
+    this.emitState();
+    this.setState('DOWNLOADING');
+
+    const destAbs = path.join(this.manager.saveDir(), rec.finalPath);
+    const partAbs = `${destAbs}.part`;
+    rec.tempPath = path.basename(partAbs);
+    await fsp.mkdir(path.dirname(destAbs), { recursive: true });
+
+    let offset = 0;
+    try { const st = await fsp.stat(partAbs); if (st.isFile() && st.size <= size) offset = st.size; else if (st.size > size) { await fsp.rm(partAbs, { force: true }); offset = 0; } } catch { /* 无 .part */ }
+    const fd = await fsp.open(partAbs, offset > 0 ? 'r+' : 'w+');
+    try {
+      await fd.truncate(offset);
+      while (offset < size) {
+        if (this.stopped || this.session !== session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
+        const want = Math.min(s.chunkBytes, size - offset);
+        const chunk = await session.getPartialObject(handle, offset, want, { timeoutMs: s.transferTimeoutMs });
+        if (!chunk || chunk.length === 0) throw Object.assign(new Error('GetPartialObject 返回空数据'), { code: 'DOWNLOAD_INTERRUPTED' });
+        await fd.write(chunk, 0, chunk.length, offset);
+        offset += chunk.length;
+        rec.bytes = offset;
+        this.manager.emit('progress', { dedupeKey: key, written: offset, total: size });
+      }
+    } finally {
+      await fd.close();
+    }
+    if (offset !== size) throw Object.assign(new Error(`数据长度不符：期望 ${size}，实得 ${offset}`), { code: 'DOWNLOAD_INTERRUPTED' });
+    // 原子重命名（同目录 rename）
+    try {
+      await fsp.rename(partAbs, destAbs);
+    } catch (e) {
+      throw Object.assign(new Error(`重命名失败: ${e.message}`), { code: 'STORAGE_FAILED' });
+    }
+    rec.status = 'DONE';
+    rec.bytes = size;
+    rec.size = size;
+    rec.error = null;
+    rec.finishedAt = Date.now();
+    rec.updatedAt = Date.now();
+    this.manager.records.set(key, rec);
+    this.manager.save();
+    this.stats.downloaded++;
+    this.stats.lastPhoto = { dedupeKey: key, finalPath: rec.finalPath, filename, at: Date.now(), size };
+    this.lastError = null;
+    this.setState('ONLINE');
+    this.log('info', `下载完成 ${cameraName}/${filename} → ${rec.finalPath}`);
+    return rec;
+  }
+
+  /** 手动重试：仅在当前会话仍可读该 handle 时有效（相机未断线） */
+  retryRecord(dedupeKey) {
+    const rec = this.manager.records.get(dedupeKey);
+    if (!rec) return false;
+    rec.status = 'QUEUED'; rec.error = null; rec.updatedAt = Date.now();
+    this.manager.save();
+    if (!this.session) { this.emitState(); return false; }
+    if (!this.retryHandles.includes(rec.handle)) this.retryHandles.push(rec.handle);
+    this.emitState();
+    this._kickWorker();
+    return true;
   }
 }
 
@@ -344,10 +364,9 @@ class CameraManager extends EventEmitter {
     this.stateFile = stateFile || path.join(saveDir || process.cwd(), 'desktop-state.json');
     this.defaultSaveDir = saveDir || path.join(require('node:os').homedir(), 'Pictures', 'NikonMultiPull');
     this.settings = { ...DEFAULT_SETTINGS, saveDir: this.defaultSaveDir };
-    this.cameras = new Map(); // id -> CameraActor
-    this.records = new Map(); // dedupeKey -> record
+    this.cameras = new Map();
+    this.records = new Map();
     this.semaphore = new Semaphore(this.settings.downloadConcurrency);
-    this.pendingSchedules = new Set();
     this.fakeCameras = fakeCameras;
     this.started = false;
     this.logs = [];
@@ -404,7 +423,6 @@ class CameraManager extends EventEmitter {
     return false;
   }
 
-  /** 添加相机（发现或手动 IP） */
   addCamera({ host, port, name, serial, model, guidHex, paired, autoPull = true, id }) {
     const cid = id || `${host}:${port || this.settings.cameraPort}`;
     if (this.cameras.has(cid)) {
@@ -442,51 +460,19 @@ class CameraManager extends EventEmitter {
     this.save();
   }
 
-  scheduleDownload(actor) {
-    if (this.pendingSchedules.has(actor.profile.id)) return;
-    this.pendingSchedules.add(actor.profile.id);
-    const run = async () => {
-      this.pendingSchedules.delete(actor.profile.id);
-      const release = await this.semaphore.acquire();
-      try {
-        if (actor.stopped || !actor.profile.autoPull) return;
-        while (!actor.stopped && actor.pending.size > 0 && actor.session) {
-          const rec = await actor.processOne();
-          if (rec === null && actor.pending.size > 0 && !actor.session) break;
-          if (rec === null) { // 可能等待退避后失败，检查 pending 是否变化
-            if (actor.pending.size > 0 && actor.downloading === false) {
-              // 避免死循环：processOne 返回 null 且未移除项时直接跳出，稍后由定时器/事件重试
-              break;
-            }
-          }
-        }
-      } finally { release(); }
-    };
-    run().catch((e) => this.log('error', `下载调度异常: ${e.stack || e}`));
-  }
-
   /** 手动重试一条失败/暂停记录 */
   retryRecord(dedupeKey) {
     const rec = this.records.get(dedupeKey);
     if (!rec) return false;
     const actor = this.cameras.get(rec.cameraId);
     if (!actor) return false;
-    rec.status = 'QUEUED'; rec.attempts = 0; rec.error = null; rec.updatedAt = Date.now();
-    actor.seenHandles.delete(rec.handle);
-    actor.pending.set(rec.handle, { filename: rec.originalFilename, size: rec.size, fails: 0 });
-    this.save();
-    this.emit('state');
-    if (actor.session) this.scheduleDownload(actor);
-    return true;
+    return actor.retryRecord(dedupeKey);
   }
 
   updateSettings(patch) {
     Object.assign(this.settings, patch);
     this.semaphore.setMax(this.settings.downloadConcurrency);
     this.save();
-    for (const a of this.cameras.values()) {
-      if (a.session) a._startLoops();
-    }
     this.emit('state');
   }
 
@@ -494,7 +480,7 @@ class CameraManager extends EventEmitter {
     const cams = [...this.cameras.values()].map((a) => ({
       id: a.profile.id, name: a.profile.cameraName || a.profile.name, serial: a.profile.serial, host: a.profile.host, port: a.profile.port,
       paired: a.profile.paired, autoPull: a.profile.autoPull, state: a.state, lastOnlineAt: a.profile.lastOnlineAt,
-      lastError: a.profile.lastError, queue: a.pending.size, downloaded: a.stats.downloaded, lastPhoto: a.stats.lastPhoto,
+      lastError: a.profile.lastError, queue: a.pendingHints + a.retryHandles.length, downloaded: a.stats.downloaded, lastPhoto: a.stats.lastPhoto,
     }));
     return {
       cameras: cams,

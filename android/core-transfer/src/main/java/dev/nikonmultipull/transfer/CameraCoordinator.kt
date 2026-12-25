@@ -79,11 +79,10 @@ class CameraCoordinator(
         return profile
     }
 
-    /** PIN 配对：成功后持久化 GUID 并进入在线/轮询状态 */
-    suspend fun pair(cameraId: String, pin: String): String {
+    /** 配对（相机需停留在「连接到计算机」配对界面）：0x952B→0x935A，成功后持久化 GUID 并连接 */
+    suspend fun pair(cameraId: String): String {
         val actor = actors[cameraId] ?: throw IllegalStateException("相机不存在: $cameraId")
-        val guid = actor.pair(pin)
-        actor.resumeAfterPair()
+        val guid = actor.pair()
         onProfilesChanged(actor.profile)
         publish(actor.status.value)
         return guid
@@ -105,7 +104,7 @@ class CameraCoordinator(
         val rec = repository.find(dedupeKey) ?: return false
         repository.requeue(dedupeKey)
         val actor = actors[rec.cameraId] ?: return false
-        actor.reconcileNow()
+        actor.retryHandle(rec.objectHandle)
         return true
     }
 

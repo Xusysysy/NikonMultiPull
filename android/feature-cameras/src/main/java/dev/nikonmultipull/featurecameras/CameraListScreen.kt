@@ -45,7 +45,7 @@ fun CameraListScreen(
     onStopScan: () -> Unit,
     onAddDiscovered: (DiscoveredCamera) -> Unit,
     onAddManual: (String, Int) -> Unit,
-    onPair: (cameraId: String, pin: String) -> Unit,
+    onPair: (cameraId: String) -> Unit,
     onToggleAutoPull: (cameraId: String, enabled: Boolean) -> Unit,
     onRemove: (cameraId: String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -116,19 +116,22 @@ fun CameraListScreen(
     }
 
     pinTarget?.let { id ->
-        var pin by remember { mutableStateOf("") }
         val name = statuses.firstOrNull { it.profile.id == id }?.profile?.displayName ?: id
         AlertDialog(
             onDismissRequest = { pinTarget = null },
-            title = { Text("输入 PIN — $name") },
+            title = { Text("配对照相机 — $name") },
             text = {
                 Column {
-                    Text("首次配对需要输入相机屏幕显示的 PIN。配对成功后 GUID 会持久化，之后自动重连。", style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(pin, { pin = it.filter { c -> c.isDigit() } }, label = { Text("PIN（2~8 位数字）") }, singleLine = true)
+                    Text(
+                        "请先在相机上进入：网络菜单 → 连接到计算机（此时相机屏幕会显示 PIN）。" +
+                            "点「开始配对」后本机会调用 0x952B → 0x935A 让相机记住本机 GUID；" +
+                            "PIN 只用于与相机屏幕核对，不在网络上传输。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { if (pin.length >= 2) { onPair(id, pin); pinTarget = null } }) { Text("配对") }
+                TextButton(onClick = { onPair(id); pinTarget = null }) { Text("开始配对") }
             },
             dismissButton = { TextButton(onClick = { pinTarget = null }) { Text("取消") } },
         )
@@ -154,7 +157,7 @@ private fun CameraCard(st: CameraStatus, onPair: () -> Unit, onToggleAutoPull: (
             st.lastError?.let { Text("最后错误：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!st.profile.paired || st.state == CameraRuntimeState.UNPAIRED) {
-                    Button(onClick = onPair) { Text(if (st.profile.paired) "重新配对" else "输入 PIN 配对") }
+                    Button(onClick = onPair) { Text(if (st.profile.paired) "重新配对" else "配对（相机配对界面）") }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("自动拉取", style = MaterialTheme.typography.bodySmall)

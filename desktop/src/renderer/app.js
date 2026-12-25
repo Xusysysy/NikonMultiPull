@@ -93,7 +93,7 @@ function cameraCard(c) {
       <div>${last ? `最近下载：<b>${esc(last.finalPath.split('/').pop())}</b><br>${fmtTime(last.at)} · ${fmtBytes(last.size)}` : '尚未下载照片'}</div>
     </div>
     <div class="card-actions">
-      ${canPair ? `<button class="btn primary" data-act="pair">${c.paired ? '重新配对/输入 PIN' : '输入 PIN 配对'}</button>` : ''}
+      ${canPair ? `<button class="btn primary" data-act="pair">${c.paired ? '重新配对' : '配对（相机配对界面）'}</button>` : ''}
       <label><input type="checkbox" data-act="autoPull" ${c.autoPull ? 'checked' : ''}/> 自动拉取</label>
       ${c.paired && c.state === 'OFFLINE' ? '<button class="btn" data-act="reconnect">立即重连</button>' : ''}
       <button class="btn danger" data-act="remove">移除</button>
@@ -190,7 +190,7 @@ $('#btnSim').addEventListener('click', async () => {
   $('#btnSim').disabled = true;
   try {
     const r = await window.nmp.fakeStart(3, '1234', 1024 * 1024 + 300);
-    toast(`仿真已启动：3 台相机，PIN=1234。请逐台点「输入 PIN 配对」`);
+    toast(`仿真已启动：3 台相机。请逐台点「配对」（仿真相机默认 PIN=1234）`);
   } catch (e) { toast('仿真启动失败：' + e.message); }
   finally { $('#btnSim').disabled = false; }
 });
@@ -200,31 +200,26 @@ $('#btnShoot').addEventListener('click', async () => {
   toast(r.ok ? `已推送 ${r.objects.length} 个新对象（ObjectAdded）` : (r.error || '请先启动仿真'));
 });
 
-/* PIN 对话框 */
+/* 配对对话框（协议：0x952B → 0x935A，PIN 只在相机屏幕显示，不经网络传输） */
 function openPin(cameraId) {
   pinTarget = cameraId;
   const c = S.cameras.find((x) => x.id === cameraId);
-  $('#pinTitle').textContent = `输入 PIN — ${c ? (c.name || c.id) : cameraId}`;
-  $('#pinInput').value = '';
+  $('#pinTitle').textContent = `配对照相机 — ${c ? (c.name || c.id) : cameraId}`;
   $('#pinError').textContent = '';
   $('#modalPin').classList.remove('hidden');
-  $('#pinInput').focus();
 }
 $('#pinCancel').addEventListener('click', () => $('#modalPin').classList.add('hidden'));
 async function submitPin() {
   if (!pinTarget) return;
-  const pin = $('#pinInput').value.trim();
-  if (!pin) { $('#pinError').textContent = '请输入 PIN'; return; }
   $('#pinOk').disabled = true;
-  $('#pinError').textContent = '正在配对…';
+  $('#pinError').textContent = '正在配对（等待相机确认）…';
   try {
-    const r = await window.nmp.pair(pinTarget, pin);
+    const r = await window.nmp.pair(pinTarget);
     if (r.ok) { $('#modalPin').classList.add('hidden'); toast(`配对成功：${r.name}（GUID 已保存）`); window.nmp.notify('NikonMultiPull', `配对成功：${r.name}`); }
-    else $('#pinError').textContent = r.code === 'PAIRING_FAILED' ? 'PIN 错误或相机拒绝配对' : (r.error || '配对失败');
+    else $('#pinError').textContent = (r.error || '配对失败') + '（请确认相机停留在「连接到计算机」配对界面）';
   } finally { $('#pinOk').disabled = false; }
 }
 $('#pinOk').addEventListener('click', submitPin);
-$('#pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitPin(); });
 
 /* 设置 */
 $('#btnChooseDir').addEventListener('click', async () => { const r = await window.nmp.chooseDir(); if (r.ok) toast('保存目录已更新'); });

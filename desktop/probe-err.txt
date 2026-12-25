@@ -1,0 +1,1 @@
+[fail] PAIRING_REQUIRED 首次连接需要 PIN 配对

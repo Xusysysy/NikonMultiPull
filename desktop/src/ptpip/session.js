@@ -1,12 +1,20 @@
 'use strict';
 /**
- * PTP/IP 会话状态机（命令通道 + 事件通道）。
- * 状态：DISCONNECTED → CONNECTING → INIT → (PAIRING) → OPENING_SESSION → READY
- * 错误分类：CONNECT_FAILED / CONNECT_TIMEOUT / PAIRING_FAILED / PAIRING_REQUIRED /
- *           INIT_FAILED / SESSION_DISCONNECTED / EVENT_TIMEOUT / TIMEOUT / PTP_ERROR
+ * Nikon PTP/IP 会话（Z6III "连接到计算机" 模式实测协议，小端）。
+ *
+ * 连接流程（与官方 Wireless Transmitter Utility 一致）：
+ *  1) TCP 连 15740 → InitCommandRequest（持久化 GUID）→ InitCommandAck / InitFail
+ *  2) 第二条 TCP（事件通道）→ InitEventRequest(conn) → InitEventAck
+ *  3) 命令通道 OpenSession(1) → OK
+ *  4) 事件通道需应答相机的 ProbeReq（type 13 → 14），并每 8s 发 ProbeReq 保活
+ *  配对（首次，相机处于配对界面）：
+ *    InitCommandRequest（新 GUID）→ GetDeviceInfo → OpenSession → 0x952B → 0x935A(0x2001) → CloseSession
+ *    （PIN 只在相机屏幕显示，不在网络上传输；0x935A 成功后相机记住该 GUID）
+ * 下载（Connect to PC + 自动发送）：
+ *    0x9010(0x2001) NEXT_TRANSFER（阻塞至有文件入队）→ 0x1008 GetObjectInfo →
+ *    0x101B GetPartialObject(handle, offset, size) 分块读取
  */
 const net = require('node:net');
-const crypto = require('node:crypto');
 const F = require('./frames');
 const { PTPIP, PTP, PtpError } = F;
 
@@ -19,462 +27,347 @@ const SESSION_STATE = {
   READY: 'READY',
 };
 
-/** 按包长切帧的累积器 */
-class PacketReader {
-  constructor(onPacket) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 带超时的帧队列 */
+class FrameStream {
+  constructor(socket, log = () => {}) {
+    this.socket = socket;
+    this.log = log;
     this.buf = Buffer.alloc(0);
-    this.onPacket = onPacket;
+    this.queue = [];
+    this.waiter = null;
+    this.closed = false;
+    this.error = null;
+    socket.on('data', (c) => this._push(c));
+    socket.on('close', () => this._fail(new PtpError('连接已关闭', 'SESSION_DISCONNECTED')));
+    socket.on('error', (e) => this._fail(new PtpError(`连接错误: ${e.message}`, 'SESSION_DISCONNECTED')));
   }
-  push(chunk) {
+  _push(chunk) {
     this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     for (;;) {
-      const p = F.tryParsePacket(this.buf);
+      let p;
+      try { p = F.tryParsePacket(this.buf); } catch (e) { this._fail(e); return; }
       if (!p) break;
       this.buf = this.buf.subarray(p.length);
-      this.onPacket(p);
+      this.queue.push(p);
+    }
+    this._drain();
+  }
+  _drain() {
+    if (this.waiter && this.queue.length) {
+      const w = this.waiter; this.waiter = null;
+      w.resolve(this.queue.shift());
     }
   }
-}
-
-/** 命令通道：串行事务（一条命令一个 transactionId，等待 OperationResponse/StartData/Data/EndData） */
-/** 命令通道：串行事务（一条命令一个 transactionId，等待 OperationResponse/StartData/Data/EndData） */
-class CommandChannel {
-  constructor(socket, log = () => {}) {
-    this.socket = socket;
-    this.log = log;
-    this.tx = 1;
-    this.queue = [];
-    this.current = null;
-    this.closed = false;
-    this.reader = new PacketReader((p) => this._onPacket(p));
-    socket.on('data', (c) => this.reader.push(c));
-    socket.on('close', () => this._failAll(new PtpError('命令通道已关闭', 'SESSION_DISCONNECTED')));
-    socket.on('error', (e) => this._failAll(new PtpError(`命令通道错误: ${e.message}`, 'SESSION_DISCONNECTED')));
-  }
-
-  _failAll(err) {
+  _fail(err) {
     this.closed = true;
-    if (this.current) {
-      clearTimeout(this.current.timer);
-      const cur = this.current;
-      this.current = null;
-      cur.reject(err);
-    }
-    while (this.queue.length) Object.assign(this.queue.shift(), { error: err }).reject(err);
+    if (!this.error) this.error = err;
+    if (this.waiter) { const w = this.waiter; this.waiter = null; w.reject(err); }
   }
-
-  _finish(cur, r) {
-    if (this.current !== cur) return;
-    this.current = null;
-    clearTimeout(cur.timer);
-    const data = cur.chunks ? Buffer.concat(cur.chunks) : Buffer.alloc(0);
-    cur.resolve({
-      responseCode: r.responseCode,
-      params: r.params,
-      data,
-      transactionId: cur.transactionId,
-      startTotal: cur.startTotal,
-    });
-    this._next();
-  }
-
-  _onPacket(p) {
-    const cur = this.current;
-    if (!cur) return;
-    // 只接受事务号匹配的帧：同一 socket 上残留的旧帧不得污染当前事务
-    if (p.type === PTPIP.OperationResponse) {
-      const r = F.decodeOperationResponse(p.payload);
-      if (r.transactionId !== cur.transactionId) return;
-      if (cur.pending) { cur.pending.then(() => this._finish(cur, r)); return; }
-      this._finish(cur, r);
-    } else if (p.type === PTPIP.StartData) {
-      const s = F.decodeStartData(p.payload);
-      if (s.transactionId !== cur.transactionId) return;
-      cur.startTotal = s.totalLength;
-      cur.chunks = [];
-      cur.received = 0;
-    } else if (p.type === PTPIP.Data && cur.chunks) {
-      const d = F.decodeData(p.payload);
-      if (d.transactionId !== cur.transactionId) return;
-      cur.chunks.push(Buffer.from(d.data));
-      cur.received += d.data.length;
-      // 背压：回调可返回 Promise（写盘）。暂停 socket 读取，写入完成再恢复
-      let ret;
-      try { ret = cur.onData?.(d.data, cur.received, cur.startTotal); } catch (e) { cur.error = e; return; }
-      if (ret && typeof ret.then === 'function') {
-        cur.pending = ret.catch(() => {});
-        this.socket.pause();
-        cur.pending.then(() => { cur.pending = null; this.socket.resume(); });
-      }
-    } else if (p.type === PTPIP.EndData) {
-      const e = F.decodeEndData(p.payload);
-      if (e.transactionId === cur.transactionId) cur.endData = true;
-    }
-  }
-
-  /**
-   * 发送操作请求。
-   * opts: { timeoutMs, onData(chunk, received, total), dataPhase }
-   * 返回 Promise<{responseCode, params, data, transactionId}>
-   */
-  send(opcode, params = [], opts = {}) {
+  next(timeoutMs = 8000) {
+    if (this.queue.length) return Promise.resolve(this.queue.shift());
+    if (this.closed) return Promise.reject(this.error || new PtpError('连接已关闭', 'SESSION_DISCONNECTED'));
     return new Promise((resolve, reject) => {
-      const run = () => {
-        if (this.closed) return reject(new PtpError('命令通道已关闭', 'SESSION_DISCONNECTED'));
-        const transactionId = this.tx++;
-        const timeoutMs = opts.timeoutMs ?? 8000;
-        const entry = {
-          transactionId, opcode, onData: opts.onData, chunks: null, startTotal: null, received: 0,
-          resolve, reject, timer: null, pending: null, error: null,
-        };
-        entry.timer = setTimeout(() => {
-          if (this.current === entry) {
-            this.current = null;
-            reject(new PtpError(`操作 0x${opcode.toString(16)} 超时(${timeoutMs}ms)`, 'TIMEOUT'));
-            this._next();
-          }
-        }, timeoutMs);
-        this.current = entry;
-        this.socket.write(F.encodeOperationRequest(opcode, transactionId, params, opts.dataPhase ? 1 : 0));
+      const timer = setTimeout(() => {
+        if (this.waiter) { this.waiter = null; reject(new PtpError(`读取超时(${timeoutMs}ms)`, 'TIMEOUT')); }
+      }, timeoutMs);
+      this.waiter = {
+        resolve: (f) => { clearTimeout(timer); resolve(f); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
       };
-      this.queue.push({ run, resolve, reject });
-      if (!this.current) this._next();
     });
   }
-
-  _next() {
-    const n = this.queue.shift();
-    if (n) n.run();
+  send(buf) {
+    if (this.closed) throw this.error || new PtpError('连接已关闭', 'SESSION_DISCONNECTED');
+    this.socket.write(buf);
   }
-}
-
-/** 事件通道：接收 Event 帧并分发给订阅者 */
-class EventChannel {
-  constructor(socket, log = () => {}) {
-    this.socket = socket;
-    this.log = log;
-    this.handlers = new Set();
-    this.reader = new PacketReader((p) => this._onPacket(p));
-    socket.on('data', (c) => this.reader.push(c));
-    socket.on('close', () => this.emit({ kind: 'channelClosed' }));
-    socket.on('error', (e) => this.log('event channel error', e.message));
-  }
-  onEvent(fn) { this.handlers.add(fn); return () => this.handlers.delete(fn); }
-  emit(ev) {
-    for (const h of [...this.handlers]) {
-      try { h(ev); } catch (e) { this.log('event handler error', e); }
-    }
-  }
-  _onPacket(p) {
-    if (p.type === PTPIP.Event) {
-      const e = F.decodeEvent(p.payload);
-      this.emit({ kind: 'event', eventCode: e.eventCode, transactionId: e.transactionId, params: e.params });
-    } else if (p.type === PTPIP.InitEventAck || p.type === PTPIP.InitCommandAck) {
-      this.emit({ kind: 'initEventAck' });
-    } else {
-      this.emit({ kind: 'unknown', type: p.type, payload: p.payload });
-    }
-  }
-}
-
-function guidToHex(guid) { return Buffer.from(guid).toString('hex'); }
-function hexToGuid(hex) { return Buffer.from(hex, 'hex'); }
-
-/**
- * ObjectInfo 解析（CIPA PTP 1.1 表）：
- * 0 storageId u32 | 4 format u16 | 6 protection u16 | 8 compressedSize u32 | 12 thumbFormat u16 |
- * 14 thumbSize u32 | 18 thumbWidth u32 | 22 thumbHeight u32 | 26 imageWidth u32 | 30 imageHeight u32 |
- * 34 bitDepth u32 | 38 parentObject u32 | 42 associationType u16 | 44 associationDesc u32 |
- * 48 sequenceNumber u32 | 52 filename string ...
- */
-function parseObjectInfo(buf) {
-  const storageId = buf.readUInt32BE(0);
-  const objectFormat = buf.readUInt16BE(4);
-  const size = buf.readUInt32BE(8);
-  const thumbSize = buf.readUInt32BE(14);
-  const imageWidth = buf.readUInt32BE(26);
-  const imageHeight = buf.readUInt32BE(30);
-  const parentObject = buf.readUInt32BE(38);
-  const filename = F.decodePtpString(buf, 52).value;
-  return { storageId, objectFormat, size, thumbSize, imageWidth, imageHeight, parentObject, filename };
+  close() { try { this.socket.destroy(); } catch { /* ignore */ } }
 }
 
 class PtpIpSession {
-  /**
-   * @param {{host:string, port?:number, log?:Function}} opts
-   */
   constructor({ host, port = 15740, log = () => {} } = {}) {
     this.host = host;
     this.port = port;
     this.log = log;
     this.state = SESSION_STATE.DISCONNECTED;
-    this.cmd = null;
-    this.evt = null;
     this.cmdSock = null;
     this.evtSock = null;
+    this.cmd = null;
+    this.evt = null;
+    this.tx = 1;
     this.connectionNumber = 0;
-    this.cameraGuid = null;
     this.cameraName = '';
-    this.sessionId = 0;
-    this.connectTimeoutMs = 5000;
-    this.cmdTimeoutMs = 8000;
+    this.cameraGuid = null;
     this.onState = null;
     this.onEvent = null;
     this.onDisconnect = null;
+    this._opChain = Promise.resolve();
+    this._probeTimer = null;
+    this._closing = false;
   }
 
-  setState(s, detail) {
+  setState(s) {
     this.state = s;
-    try { this.onState?.(s, detail); } catch { /* ignore */ }
+    try { this.onState?.(s); } catch { /* ignore */ }
   }
 
-  _connect() {
+  _tcp() {
     return new Promise((resolve, reject) => {
-      const socket = net.createConnection({ host: this.host, port: this.port });
-      socket.setNoDelay(true);
-      socket.on('error', () => { /* 错误已由 once('error') 或 close 处理，避免未监听导致进程崩溃 */ });
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new PtpError(`连接 ${this.host}:${this.port} 超时`, 'CONNECT_TIMEOUT'));
-      }, this.connectTimeoutMs);
-      socket.once('connect', () => { clearTimeout(timer); resolve(socket); });
-      socket.once('error', (e) => { clearTimeout(timer); reject(new PtpError(`连接失败: ${e.message}`, 'CONNECT_FAILED')); });
+      const s = net.createConnection({ host: this.host, port: this.port });
+      s.setNoDelay(true);
+      s.on('error', () => { /* 错误由 close 流程处理，避免未监听崩溃 */ });
+      const timer = setTimeout(() => { s.destroy(); reject(new PtpError(`连接 ${this.host}:${this.port} 超时`, 'CONNECT_TIMEOUT')); }, 5000);
+      s.once('connect', () => { clearTimeout(timer); resolve(s); });
+      s.once('close', () => { clearTimeout(timer); reject(new PtpError('连接被关闭', 'CONNECT_FAILED')); });
     });
   }
 
-  _initCommand(socket, guidHex, friendlyName) {
-    return new Promise((resolve, reject) => {
-      const guid = hexToGuid(guidHex);
-      const frame = F.encodeInitCommandRequest(guid, friendlyName);
-      const reader = new PacketReader((p) => {
-        try {
-          if (p.type === PTPIP.InitCommandAck) {
-            cleanup();
-            resolve(F.decodeInitCommandAck(p.payload));
-          } else if (p.type === PTPIP.InitFail) {
-            cleanup();
-            reject(new PtpError(`InitFail 0x${F.decodeInitFail(p.payload).reason.toString(16)}`, 'INIT_FAILED'));
-          }
-        } catch (e) { cleanup(); reject(e); }
-      });
-      const onData = (c) => reader.push(c);
-      const onClose = () => { cleanup(); reject(new PtpError('InitCommand 连接被关闭', 'SESSION_DISCONNECTED')); };
-      const onError = (e) => { cleanup(); reject(new PtpError(`InitCommand 错误: ${e.message}`, 'INIT_FAILED')); };
-      const timer = setTimeout(() => { cleanup(); reject(new PtpError('InitCommand 超时', 'EVENT_TIMEOUT')); }, this.cmdTimeoutMs);
-      const cleanup = () => {
-        clearTimeout(timer);
-        socket.off('data', onData); socket.off('close', onClose); socket.off('error', onError);
-      };
-      socket.on('data', onData);
-      socket.on('close', onClose);
-      socket.on('error', onError);
-      socket.write(frame);
-    });
-  }
-
-  _initEvent(socket, connectionNumber) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = () => { if (!settled) { settled = true; clearTimeout(timer); socket.off('data', onData); resolve(); } };
-      const timer = setTimeout(done, 1500);
-      const onData = (chunk) => {
-        // 任何来自事件通道的首包（InitEventAck 或随后的 Event 帧）都视为握手完成
-        try {
-          if (F.tryParsePacket(chunk)) done();
-        } catch { done(); }
-      };
-      socket.on('data', onData);
-      socket.write(F.encodeInitEventRequest(connectionNumber));
-    });
-  }
-
-  /**
-   * 建立完整会话：
-   *  - 若给了 guidHex 且相机接受 → 直接 READY（无需 PIN）
-   *  - 否则若给了 pin → 用 "pin:<PIN>" 重新握手完成配对 → READY，并返回 guidHex
-   *  - 两者都无 → 抛 PAIRING_REQUIRED
-   * @param {{guidHex?: string, pin?: string, friendlyName?: string}} opts
-   * @returns {Promise<{guidHex: string, friendlyName: string, connectionNumber: number, pairedNow: boolean}>}
-   */
-  async connect(opts = {}) {
+  async _openChannels(guidHex, friendlyName) {
     this.setState(SESSION_STATE.CONNECTING);
-    const cmdSock = await this._connect();
+    const cmdSock = await this._tcp();
     this.cmdSock = cmdSock;
+    this.cmd = new FrameStream(cmdSock, this.log);
     this.setState(SESSION_STATE.INIT);
-    const friendlyName = opts.friendlyName || 'NikonMultiPull';
-    let ack = null;
-    const guidHex = opts.guidHex;
-
-    if (guidHex) {
-      try {
-        ack = await this._initCommand(cmdSock, guidHex, friendlyName);
-      } catch (e) {
-        const code = e && e.code;
-        cmdSock.destroy();
-        this._reset();
-        if (code === 'INIT_FAILED' && opts.pin != null) {
-          this.log('init command rejected for stored guid', e.message);
-          return this._connectWithPin(opts);
-        }
-        if (code === 'INIT_FAILED') throw new PtpError('相机不接受已保存的 GUID，需要 PIN 配对', 'PAIRING_REQUIRED');
-        throw e;
-      }
-      return this._afterInitAck(cmdSock, ack, { guidHex, pairedNow: false });
+    const guid = Buffer.from(guidHex, 'hex');
+    if (guid.length !== 16) throw new PtpError('GUID 必须 16 字节', 'BAD_GUID');
+    this.cmd.send(F.encodeInitCommandRequest(guid, friendlyName));
+    const f = await this.cmd.next(6000);
+    if (f.type === PTPIP.InitFail) {
+      const reason = F.decodeInitFail(f.payload).reason;
+      this._destroy();
+      throw new PtpError(`相机拒绝连接(InitFail 0x${reason.toString(16)})：该 GUID 未配对或相机不在配对界面`, 'PAIRING_REQUIRED');
     }
-    if (opts.pin != null) {
-      cmdSock.destroy();
-      this._reset();
-      return this._connectWithPin(opts);
+    if (f.type !== PTPIP.InitCommandAck) {
+      this._destroy();
+      throw new PtpError(`握手收到意外帧 0x${f.type.toString(16)}`, 'PROTOCOL_ERROR');
     }
-    cmdSock.destroy();
-    this._reset();
-    throw new PtpError('首次连接需要 PIN 配对', 'PAIRING_REQUIRED');
-  }
-
-  async _connectWithPin(opts) {
-    const cmdSock = await this._connect();
-    this.cmdSock = cmdSock;
-    this.setState(SESSION_STATE.PAIRING);
-    const guid = crypto.randomBytes(16);
-    guid.writeUInt32BE(0x4e4d5001, 0); // "NMP\1" 标识本项目生成
-    const guidHex = guid.toString('hex');
-    let ack;
-    try {
-      ack = await this._initCommand(cmdSock, guidHex, `pin:${opts.pin}`);
-    } catch (e) {
-      cmdSock.destroy();
-      this._reset();
-      throw new PtpError(`PIN 配对失败: ${e.message}`, 'PAIRING_FAILED');
-    }
-    return this._afterInitAck(cmdSock, ack, { guidHex, pairedNow: true });
-  }
-
-  async _afterInitAck(cmdSock, ack, { guidHex, pairedNow }) {
+    const ack = F.decodeInitCommandAck(f.payload);
     this.connectionNumber = ack.connectionNumber;
-    this.cameraGuid = ack.guid;
     this.cameraName = ack.friendlyName;
-    const evtSock = await this._connect();
+    this.cameraGuid = ack.guid;
+    cmdSock.on('close', () => this._handleDisconnect());
+
+    // 事件通道（必须在 OpenSession 前建立）
+    const evtSock = await this._tcp();
     this.evtSock = evtSock;
-    this.setState(SESSION_STATE.OPENING_SESSION);
-    await this._initEvent(evtSock, this.connectionNumber);
-    this.evt = new EventChannel(evtSock, this.log);
-    const myEvtSock = evtSock;
-    this.evt.onEvent((ev) => {
-      // 旧连接异步到达的 close 不得影响新会话
-      if (this.evtSock !== myEvtSock) return;
-      if (ev.kind === 'channelClosed') this._handleDrop();
-      else if (ev.kind === 'event') this.onEvent?.(ev);
-    });
-    this.cmd = new CommandChannel(cmdSock, this.log);
-    const myCmdSock = cmdSock;
-    cmdSock.on('close', () => { if (this.cmdSock === myCmdSock) this._handleDrop(); });
-
-    this.sessionId = (Math.floor(Math.random() * 0x7fffffff) + 1) >>> 0;
-    const r = await this.operation(PTP.OpenSession, [this.sessionId]);
-    if (r.responseCode !== PTP.OK) {
-      this._reset();
-      this.setState(SESSION_STATE.DISCONNECTED);
-      throw new PtpError(`OpenSession 失败 0x${r.responseCode.toString(16)}`, 'SESSION_OPEN_FAILED');
+    this.evt = new FrameStream(evtSock, this.log);
+    evtSock.on('close', () => this._handleDisconnect());
+    this.evt.send(F.encodeInitEventRequest(this.connectionNumber));
+    const ef = await this.evt.next(3000);
+    if (ef.type !== PTPIP.InitEventAck) {
+      this._destroy();
+      throw new PtpError(`事件通道握手失败 0x${ef.type.toString(16)}`, 'PROTOCOL_ERROR');
     }
-    this.setState(SESSION_STATE.READY);
-    return { guidHex, friendlyName: ack.friendlyName, connectionNumber: this.connectionNumber, pairedNow };
+    this._startEventLoop();
+    this._startProbeLoop();
+    return ack;
   }
 
-  _handleDrop() {
+  _startEventLoop() {
+    this._evtLoop = (async () => {
+      try {
+        for (;;) {
+          const f = await this.evt.next(30 * 60 * 1000);
+          if (f.type === PTPIP.ProbeRequest) {
+            try { this.evt.send(F.encodeProbeResponse()); } catch { /* ignore */ }
+          } else if (f.type === PTPIP.Event) {
+            const e = F.decodeEvent(f.payload);
+            try { this.onEvent?.({ eventCode: e.eventCode, params: e.params }); } catch { /* ignore */ }
+          } else if (f.type === PTPIP.ProbeResponse || f.type === PTPIP.Cancel) {
+            // 忽略
+          } else {
+            this.log(`事件通道未知帧 0x${f.type.toString(16)} len=${f.payload.length} hex=${f.payload.toString('hex').slice(0, 64)}`);
+          }
+        }
+      } catch { /* 连接关闭，由 socket close 处理 */ }
+    })();
+  }
+
+  _startProbeLoop() {
+    clearInterval(this._probeTimer);
+    this._probeTimer = setInterval(() => {
+      try { if (this.evt && !this._closing) this.evt.send(F.encodeProbeRequest()); } catch { /* ignore */ }
+    }, 8000);
+    this._probeTimer.unref?.();
+  }
+
+  _handleDisconnect() {
+    if (this._closing) return;
     if (this.state === SESSION_STATE.DISCONNECTED) return;
-    const prev = this.state;
-    this._reset();
+    this._destroy();
     this.setState(SESSION_STATE.DISCONNECTED);
-    if (prev === SESSION_STATE.READY) {
-      this.onDisconnect?.(new PtpError('相机会话断开', 'SESSION_DISCONNECTED'));
-    }
+    try { this.onDisconnect?.(new PtpError('相机会话断开', 'SESSION_DISCONNECTED')); } catch { /* ignore */ }
   }
 
-  /** 立即销毁所有 socket，不发送 CloseSession（用于重连/断开场景，避免复用被对端 RST 的连接） */
-  _reset() {
+  _destroy() {
+    clearInterval(this._probeTimer);
+    this._probeTimer = null;
     const cs = this.cmdSock; const es = this.evtSock;
-    this.cmdSock = null;
-    this.evtSock = null;
-    this.cmd = null;
-    this.evt = null;
-    this.connectionNumber = 0;
-    // 清空事件/命令通道的内部状态，避免残留的定时器与回调影响后续会话
+    this.cmdSock = null; this.evtSock = null; this.cmd = null; this.evt = null;
     try { cs?.destroy(); } catch { /* ignore */ }
     try { es?.destroy(); } catch { /* ignore */ }
   }
 
-  /** 断开并等待两个 socket 真正关闭，确保不残留句柄（测试/退出时用） */
-  async shutdown() {
-    const sockets = [this.cmdSock, this.evtSock].filter(Boolean);
-    this._reset();
-    this.setState(SESSION_STATE.DISCONNECTED);
-    await Promise.all(sockets.map((s) => new Promise((res) => {
-      if (s.destroyed && s.closed) return res();
-      s.once('close', res);
-      // 兜底：强制关闭
-      setTimeout(res, 200);
-    })));
-  }
-
-  async close() {
-    const cs = this.cmdSock; const es = this.evtSock;
-    // 不再共用连接做 CloseSession：直接销毁，避免与下一次 _connect 竞争/复用
-    this._reset();
-    this.setState(SESSION_STATE.DISCONNECTED);
-    void cs; void es;
-  }
-
-  /** 发送一条命令（内部走串行队列） */
-  operation(opcode, params = [], opts = {}) {
-    if (!this.cmd) return Promise.reject(new PtpError('未连接', 'SESSION_DISCONNECTED'));
-    return this.cmd.send(opcode, params, { timeoutMs: opts.timeoutMs ?? this.cmdTimeoutMs, ...opts });
-  }
-
-  /** 枚举对象句柄 */
-  async getObjectHandles(storageId = 0xffffffff, format = 0, parent = 0) {
-    const r = await this.operation(PTP.GetObjectHandles, [storageId, format, parent]);
-    if (r.responseCode !== PTP.OK) throw new PtpError(`GetObjectHandles 失败 0x${r.responseCode.toString(16)}`, 'PTP_ERROR');
-    const out = [];
-    for (let i = 0; i + 4 <= r.data.length; i += 4) out.push(r.data.readUInt32BE(i));
-    return out;
-  }
-
-  /** GetObjectInfo；对象未就绪返回 {ready:false, responseCode} */
-  async getObjectInfo(handle) {
-    const r = await this.operation(PTP.GetObjectInfo, [handle]);
-    if (r.responseCode !== PTP.OK || r.data.length < 54) {
-      return { ready: false, responseCode: r.responseCode, info: null };
+  /** 用已配对 GUID 建立完整会话（READY） */
+  async connect(guidHex, { friendlyName = 'NikonMultiPull' } = {}) {
+    try {
+      await this._openChannels(guidHex, friendlyName);
+      this.setState(SESSION_STATE.OPENING_SESSION);
+      const r = await this.op(PTP.OpenSession, [1], { timeoutMs: 8000 });
+      if (r.code !== PTP.OK) throw new PtpError(`OpenSession 失败 0x${r.code.toString(16)}`, 'SESSION_OPEN_FAILED');
+      this.setState(SESSION_STATE.READY);
+      this.log(`会话就绪 camera=${this.cameraName} conn=${this.connectionNumber}`);
+      return { guidHex, cameraName: this.cameraName, connectionNumber: this.connectionNumber };
+    } catch (e) {
+      this._closing = true;
+      this._destroy();
+      this.setState(SESSION_STATE.DISCONNECTED);
+      this._closing = false;
+      throw e;
     }
-    const info = parseObjectInfo(r.data);
-    if (info.size <= 0) return { ready: false, responseCode: r.responseCode, info };
-    return { ready: true, responseCode: r.responseCode, info };
   }
 
   /**
-   * 下载对象到分块回调。
-   * onChunk 返回 false 表示调用方不再需要剩余数据（如续传丢弃前缀）。
-   * 返回 {responseCode, total}
+   * 首次配对（相机需处于「连接到计算机」配对界面，此时相机接受新 GUID）：
+   * InitCommandRequest(新 GUID) → GetDeviceInfo → OpenSession → 0x952B → 0x935A(0x2001) → CloseSession
+   * 返回相机记住的 GUID。
    */
-  async getObject(handle, { onChunk, timeoutMs = 120000 } = {}) {
-    const r = await this.operation(PTP.GetObject, [handle], {
-      timeoutMs,
-      onData: (chunk) => {
-        // 分块回调必须等待写入完成（返回 Promise）——命令通道会串行等待再处理下一帧
-        return onChunk ? onChunk(chunk) : undefined;
-      },
-    });
-    if (r.responseCode !== PTP.OK) throw new PtpError(`GetObject 失败 0x${r.responseCode.toString(16)}`, 'PTP_ERROR');
-    return { responseCode: r.responseCode, total: r.startTotal ?? r.data.length };
+  async pair(guidHex, { friendlyName = 'NikonMultiPull' } = {}) {
+    try {
+      this.setState(SESSION_STATE.PAIRING);
+      await this._openChannels(guidHex, friendlyName);
+      try { await this.op(PTP.GetDeviceInfo, [], { timeoutMs: 5000 }); } catch { /* 部分固件可跳过 */ }
+      const r = await this.op(PTP.OpenSession, [1], { timeoutMs: 8000 });
+      if (r.code !== PTP.OK) throw new PtpError(`OpenSession 失败 0x${r.code.toString(16)}`, 'PAIRING_FAILED');
+      await this.op(PTP.PairRequest, [], { timeoutMs: 10000 }); // 0x952B：相机屏幕显示 PIN
+      const confirm = await this.op(PTP.PairConfirm, [PTP.OK], { timeoutMs: 10000 }); // 0x935A(0x2001)：相机记住 GUID
+      if (confirm.code !== PTP.OK) throw new PtpError(`相机拒绝配对 0x${confirm.code.toString(16)}`, 'PAIRING_FAILED');
+      try { await this.op(PTP.CloseSession, [], { timeoutMs: 2000 }); } catch { /* 配对成功后相机可能已挂断 */ }
+      this._closing = true;
+      this._destroy();
+      this.setState(SESSION_STATE.DISCONNECTED);
+      this._closing = false;
+      return { guidHex, cameraName: this.cameraName };
+    } catch (e) {
+      this._closing = true;
+      this._destroy();
+      this.setState(SESSION_STATE.DISCONNECTED);
+      this._closing = false;
+      if (e instanceof PtpError) throw e;
+      throw new PtpError(e.message, 'PAIRING_FAILED');
+    }
   }
 
-  /** 轮询 GetEvent：事件本身经事件通道异步到达；本调用只取相机响应 */
-  async pollEvents(timeoutMs = 2000) {
-    const r = await this.operation(0x90c7, [], { timeoutMs });
-    if (r.responseCode !== PTP.OK) throw new PtpError(`GetEvent 失败 0x${r.responseCode.toString(16)}`, 'PTP_ERROR');
+  /** 发送一条命令并等待最终响应（内部按顺序串行，与相机一致） */
+  op(opcode, params = [], { timeoutMs = 8000, onData } = {}) {
+    const run = () => this._opNow(opcode, params, { timeoutMs, onData });
+    const p = this._opChain.then(run, run);
+    this._opChain = p.then(() => {}, () => {});
+    return p;
+  }
+
+  async _opNow(opcode, params, { timeoutMs = 8000, onData } = {}) {
+    if (!this.cmd || this.state === SESSION_STATE.DISCONNECTED) throw new PtpError('未连接', 'SESSION_DISCONNECTED');
+    const tx = this.tx++;
+    this.cmd.send(F.encodeOperationRequest(opcode, tx, params));
+    let data = Buffer.alloc(0);
+    let startTotal = -1;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const remain = Math.max(200, deadline - Date.now());
+      let f;
+      try {
+        f = await this.cmd.next(remain);
+      } catch (e) {
+        if (e.code === 'TIMEOUT') throw new PtpError(`操作 0x${opcode.toString(16)} 超时(${timeoutMs}ms)`, 'OPERATION_TIMEOUT');
+        throw e;
+      }
+      if (f.type === PTPIP.StartData) {
+        const s = F.decodeStartData(f.payload);
+        if (s.transactionId === tx) startTotal = s.totalLength;
+      } else if (f.type === PTPIP.Data || f.type === PTPIP.EndData) {
+        const d = f.type === PTPIP.Data ? F.decodeData(f.payload) : F.decodeEndData(f.payload);
+        if (d.transactionId === tx && d.data.length) {
+          data = Buffer.concat([data, d.data]);
+          onData?.(d.data, data.length, startTotal);
+        }
+      } else if (f.type === PTPIP.OperationResponse) {
+        const r = F.decodeOperationResponse(f.payload);
+        if (r.transactionId !== tx) continue;
+        return { code: r.responseCode, params: r.params, data, startTotal };
+      } else if (f.type === PTPIP.ProbeRequest) {
+        try { this.cmd.send(F.encodeProbeResponse()); } catch { /* ignore */ }
+      } else if (f.type === PTPIP.ProbeResponse || f.type === PTPIP.Cancel) {
+        // 忽略
+      } else {
+        this.log(`命令通道未知帧 0x${f.type.toString(16)} len=${f.payload.length}`);
+      }
+    }
+  }
+
+  async close() {
+    this._closing = true;
+    try {
+      if (this.state === SESSION_STATE.READY) {
+        await Promise.race([this.op(PTP.CloseSession, [], { timeoutMs: 1500 }), sleep(1500)]);
+      }
+    } catch { /* ignore */ }
+    this._destroy();
+    this.setState(SESSION_STATE.DISCONNECTED);
+    this._closing = false;
+  }
+
+  // ---------- 高层操作 ----------
+  /** GetObjectInfo：仅对已解锁（0x9010 交出）的对象有效；失败/未就绪返回 null */
+  async getObjectInfo(handle) {
+    try {
+      const r = await this.op(PTP.GetObjectInfo, [handle]);
+      if (r.code !== PTP.OK || r.data.length < 54) return null;
+      const info = F.parseObjectInfo(r.data);
+      if (!info.size) return null;
+      return info;
+    } catch (e) {
+      if (e.code === 'SESSION_DISCONNECTED') throw e;
+      return null;
+    }
+  }
+
+  /**
+   * 0x9010 NEXT_TRANSFER：取自动发送队列里最早的一项（阻塞直到有文件入队或超时）。
+   * 返回 {flag, handle, path, filename, size}；超时返回 null（调用方视为相机队列暂空）。
+   */
+  async nextTransfer({ timeoutMs = 60000 } = {}) {
+    const r = await this.op(PTP.NextTransfer, [PTP.OK], { timeoutMs });
+    if (r.code !== PTP.OK) return null;
+    return F.parseNextTransfer(r.data);
+  }
+
+  /** 0x101B GetPartialObject：按偏移读取已解锁对象的字节 */
+  async getPartialObject(handle, offset, size, { timeoutMs = 30000 } = {}) {
+    const r = await this.op(PTP.GetPartialObject, [handle, offset, size], { timeoutMs });
+    if (r.code !== PTP.OK) throw new PtpError(`GetPartialObject 失败 0x${r.code.toString(16)}`, 'PTP_ERROR');
+    return r.data;
+  }
+
+  /** 0x90C7 GetEvent 轮询：返回 [{eventCode, params}]（同时事件也会走事件通道） */
+  async pollEvents() {
+    try {
+      const r = await this.op(PTP.GetEvent, [], { timeoutMs: 3000 });
+      if (r.code !== PTP.OK) return [];
+      return F.parseEventList(r.data);
+    } catch (e) {
+      if (e.code === 'SESSION_DISCONNECTED') throw e;
+      return [];
+    }
+  }
+
+  /** 诊断：GetDeviceInfo 原始数据 */
+  async getDeviceInfo() {
+    const r = await this.op(PTP.GetDeviceInfo, []);
+    if (r.code !== PTP.OK) throw new PtpError(`GetDeviceInfo 失败 0x${r.code.toString(16)}`, 'PTP_ERROR');
+    return r.data;
   }
 }
 
-module.exports = {
-  SESSION_STATE, PacketReader, CommandChannel, EventChannel, PtpIpSession,
-  parseObjectInfo, guidToHex, hexToGuid,
-};
+module.exports = { SESSION_STATE, FrameStream, PtpIpSession };

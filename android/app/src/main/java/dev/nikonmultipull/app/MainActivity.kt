@@ -105,11 +105,10 @@ private fun AppRoot(app: NmpApp) {
                         app.coordinator.addOrUpdate(profile)
                     }
                 },
-                onPair = { id, pin ->
+                onPair = { id ->
                     scope.launch {
-                        runCatching { app.coordinator.pair(id, pin) }.onFailure { e ->
-                            app.coordinator.addOrUpdate(statuses[id]?.profile ?: return@onFailure)
-                            android.util.Log.w("NmpApp", "pair failed: ${e.message}")
+                        runCatching { app.coordinator.pair(id) }.onFailure { e ->
+                            app.coordinator.addLog("WARN", "配对失败: ${e.message}（请确认相机停留在「连接到计算机」配对界面）")
                         }
                     }
                 },

@@ -1,8 +1,18 @@
 'use strict';
 /**
- * PTP/IP 帧编解码（CIPA PTP-IP 1.0）+ PTP 容器。
- * 所有整数均为大端。该模块不依赖 Electron/Node 网络栈，可在 Android 端用相同表格实现。
+ * Nikon（Z6III 实测）PTP/IP 帧编解码 —— 小端（little-endian）实现。
+ *
+ * 实测结论（2026-12-25，Z6III "连接到计算机" 模式，固件界面显示 Z6_3_8026851）：
+ *  - 所有整数字段均为小端：帧头 length(u32) + type(u32)、opcode(u16)、transactionId(u32)、
+ *    StartData(tx u32 + total u32 + 0 u32)、Data/EndData(tx u32 + data)。
+ *  - InitCommandRequest 载荷 = GUID(16) + 友好名(UTF-16LE, 以 0x0000 结尾) + u32(0x00010000)。
+ *  - InitCommandAck 载荷 = connId(u32) + 相机 GUID(16) + 相机名(UTF-16LE, NUL 结尾) + 版本(u32)。
+ *  - 配对：OpenSession 后调用厂商操作码 0x952B，再调用 0x935A(参数 0x2001)，相机会记住该 GUID。
+ *  - "连接到计算机" 模式下卡片对象不可直接浏览（GetObjectInfo/GetObject → 0x200F AccessDenied），
+ *    只能通过 0x9010(NEXT_TRANSFER) 取自动发送队列里的文件，再用 0x101B(GetPartialObject) 按偏移读取。
+ *  - 事件通道需应答相机的 ProbeReq(type 13 → ProbeResp type 14)，否则相机会断开事件通道。
  */
+const crypto = require('node:crypto');
 
 const PTPIP = {
   InitCommandRequest: 0x00000001,
@@ -17,10 +27,11 @@ const PTPIP = {
   Data: 0x0000000a,
   Cancel: 0x0000000b,
   EndData: 0x0000000c,
+  ProbeRequest: 0x0000000d,
+  ProbeResponse: 0x0000000e,
 };
 
 const PTP = {
-  // 标准操作码
   GetDeviceInfo: 0x1001,
   OpenSession: 0x1002,
   CloseSession: 0x1003,
@@ -28,42 +39,32 @@ const PTP = {
   GetObjectHandles: 0x1007,
   GetObjectInfo: 0x1008,
   GetObject: 0x1009,
-  GetThumb: 0x100a,
-  DeleteObject: 0x100b,
+  GetPartialObject: 0x101b,
+  // 尼康厂商操作码（实测）
+  PairRequest: 0x952b,
+  PairConfirm: 0x935a,
+  NextTransfer: 0x9010,
+  GetEvent: 0x90c7,
   // 响应码
   OK: 0x2001,
   GeneralError: 0x2002,
   SessionNotOpen: 0x2003,
   InvalidTransactionID: 0x2004,
   OperationNotSupported: 0x2005,
+  ParameterNotSupported: 0x2006,
   IncompleteTransfer: 0x2007,
   InvalidStorageId: 0x2008,
   InvalidObjectHandle: 0x2009,
-  StoreNotAvailable: 0x2010,
-  InvalidParentObject: 0x2019,
-  DeviceBusy: 0xa002,
+  DeviceBusy: 0x2019,
+  AccessDenied: 0x200f,
   // 事件码
   ObjectAdded: 0x4002,
-  ObjectRemoved: 0x4006,
-  StoreAdded: 0x400d,
-  DevicePropChanged: 0xc189,
-};
-
-// 尼康扩展操作码（仅已公开/已知的）
-const NIKON = {
-  SetRemoteMode: 0x9201,
-  GetVendorPropCodes: 0x9438,
-  GetEvent: 0x90c7,
-  GetVendorPropValue: 0x9203,
-  ChangeApplicationMode: 0x9435,
-  PairingRequest: 0x920008, // 若与机型不符，由适配层记录 0x2005 并降级
-};
-
-// 尼康扩展事件码
-const NIKON_EVENTS = {
-  ObjectAddedEx: 0xc001,
-  DevicePropChangedEx: 0xc189,
-  CaptureComplete: 0xc002,
+  ObjectRemoved: 0x4003,
+  StoreAdded: 0x4004,
+  StoreRemoved: 0x4005,
+  DevicePropChanged: 0x4006,
+  DeviceInfoChanged: 0x4008,
+  CaptureComplete: 0x400d,
 };
 
 class PtpError extends Error {
@@ -74,26 +75,27 @@ class PtpError extends Error {
   }
 }
 
-/** 把 16 位数组转成 UTF-16BE Buffer（PTP 字符串，含或不含结尾 0 均可）。 */
+// ---------- 小端基础 ----------
+function u16(v) { const b = Buffer.alloc(2); b.writeUInt16LE(Number(v) & 0xffff, 0); return b; }
+function u32(v) { const b = Buffer.alloc(4); b.writeUInt32LE(Number(v) >>> 0, 0); return b; }
+function readU16(b, off) { return b.readUInt16LE(off); }
+function readU32(b, off) { return b.readUInt32LE(off); }
+
+/** PTP 字符串：1 字节字符数（含结尾 NUL）+ UTF-16LE 字符 + 0x0000 */
 function encodePtpString(str, withNul = true) {
-  const s = String(str ?? '');
-  const chars = Array.from(s);
-  // PTP 字符串：1 字节字符数（含结尾 NUL）+ UTF-16LE 字符 + 0x0000
-  const out = Buffer.alloc(1 + (chars.length + (withNul ? 1 : 0)) * 2);
-  out.writeUInt8(chars.length + (withNul ? 1 : 0), 0);
+  const chars = Array.from(String(str ?? ''));
+  const count = chars.length + (withNul ? 1 : 0);
+  const out = Buffer.alloc(1 + count * 2);
+  out.writeUInt8(count, 0);
   let off = 1;
-  for (const ch of chars) {
-    out.writeUInt16LE(ch.charCodeAt(0), off);
-    off += 2;
-  }
+  for (const ch of chars) { out.writeUInt16LE(ch.charCodeAt(0), off); off += 2; }
   if (withNul) out.writeUInt16LE(0, off);
   return out;
 }
 
-/** 读取 PTP 字符串，返回 {value, next} */
 function decodePtpString(buf, offset = 0) {
   if (offset >= buf.length) return { value: '', next: offset };
-  const count = buf.readUInt8(offset);
+  const count = buf[offset];
   if (count === 0) return { value: '', next: offset + 1 };
   const chars = [];
   let off = offset + 1;
@@ -106,21 +108,19 @@ function decodePtpString(buf, offset = 0) {
   return { value: chars.join(''), next: off };
 }
 
-/**
- * 读取一个“总长度 + 类型”的帧。返回 {length, type, payload, raw}
- * 输入可以是任意长度 buffer；不足时返回 null（由调用方累积）。
- */
-function tryParsePacket(buf) {
-  if (buf.length < 8) return null;
-  const length = buf.readUInt32BE(0);
-  if (length < 8) throw new PtpError(`非法包长度 ${length}`, 'BAD_LENGTH');
-  if (buf.length < length) return null;
-  const type = buf.readUInt32BE(4);
-  const raw = buf.subarray(0, length);
-  return { length, type, payload: buf.subarray(8, length), raw };
+function wrap(type, payload) {
+  return Buffer.concat([u32(payload.length + 8), u32(type), payload]);
 }
 
-/** 从流里切出所有完整包，返回 {packets, rest} */
+function tryParsePacket(buf) {
+  if (buf.length < 8) return null;
+  const length = buf.readUInt32LE(0);
+  if (length < 8) throw new PtpError(`非法包长度 ${length}`, 'BAD_LENGTH');
+  if (length > 64 * 1024 * 1024) throw new PtpError(`包长度过大 ${length}`, 'BAD_LENGTH');
+  if (buf.length < length) return null;
+  return { length, type: buf.readUInt32LE(4), payload: buf.subarray(8, length), raw: buf.subarray(0, length) };
+}
+
 function splitPackets(buf) {
   const packets = [];
   let rest = buf;
@@ -133,176 +133,184 @@ function splitPackets(buf) {
   return { packets, rest };
 }
 
-function u32(v) {
-  const b = Buffer.alloc(4);
-  b.writeUInt32BE(Number(v) >>> 0, 0);
-  return b;
+// ---------- 握手 ----------
+/** 生成 16 字节 GUID：前缀 "NMP\1" + 12 字节随机（持久化后重复使用） */
+function makeGuid(randomBytes) {
+  const g = Buffer.alloc(16);
+  g.writeUInt32BE(0x4e4d5001, 0);
+  Buffer.from(randomBytes).copy(g, 4, 0, 12);
+  return g;
 }
+function randomGuid() { return makeGuid(crypto.randomBytes(12)); }
 
-function encodeInitCommandRequest(guid, friendlyName, major = 1, minor = 0) {
-  const g = Buffer.from(guid);
-  if (g.length !== 16) throw new PtpError('GUID 必须 16 字节', 'BAD_GUID');
-  const name = encodePtpString(friendlyName);
-  const payload = Buffer.concat([g, name, u32(major), u32(minor)]);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.InitCommandRequest), payload]);
+/** InitCommandRequest 载荷：GUID(16) + UTF-16LE 名称 + NUL + u32 0x00010000 */
+function encodeInitCommandRequest(guid, friendlyName) {
+  if (guid.length !== 16) throw new PtpError('GUID 必须 16 字节', 'BAD_GUID');
+  const name = Buffer.from(String(friendlyName ?? ''), 'utf16le');
+  const payload = Buffer.concat([guid, name, Buffer.from([0, 0]), u32(0x00010000)]);
+  return wrap(PTPIP.InitCommandRequest, payload);
 }
 
 function decodeInitCommandRequest(payload) {
   const guid = payload.subarray(0, 16);
-  const name = decodePtpString(payload, 16);
-  let off = name.next;
-  const major = off + 4 <= payload.length ? payload.readUInt32BE(off) : 0;
-  const minor = off + 8 <= payload.length ? payload.readUInt32BE(off + 4) : 0;
-  return { guid, friendlyName: name.value, major, minor };
+  let end = 16;
+  while (end + 1 < payload.length - 4 && !(payload[end] === 0 && payload[end + 1] === 0)) end += 2;
+  const friendlyName = payload.subarray(16, end).toString('utf16le');
+  const version = readU32(payload, payload.length - 4);
+  return { guid, friendlyName, version };
 }
 
 function encodeInitCommandAck(connectionNumber, guid, friendlyName) {
-  const g = Buffer.from(guid);
-  const name = encodePtpString(friendlyName);
-  const payload = Buffer.concat([u32(connectionNumber), g, name]);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.InitCommandAck), payload]);
+  const name = Buffer.from(String(friendlyName ?? ''), 'utf16le');
+  const payload = Buffer.concat([u32(connectionNumber), guid, name, Buffer.from([0, 0]), u32(0x00010000)]);
+  return wrap(PTPIP.InitCommandAck, payload);
 }
 
 function decodeInitCommandAck(payload) {
-  const connectionNumber = payload.readUInt32BE(0);
+  const connectionNumber = readU32(payload, 0);
   const guid = payload.subarray(4, 20);
-  const name = decodePtpString(payload, 20);
-  return { connectionNumber, guid, friendlyName: name.value };
+  const tail = payload.subarray(payload.length - 4);
+  const nameEnd = payload.length - 4;
+  let end = 20;
+  while (end + 1 < nameEnd && !(payload[end] === 0 && payload[end + 1] === 0)) end += 2;
+  const friendlyName = payload.subarray(20, end).toString('utf16le');
+  return { connectionNumber, guid, friendlyName, version: readU32(tail, 0) };
 }
 
-function encodeInitEventRequest(connectionNumber) {
-  const payload = u32(connectionNumber);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.InitEventRequest), payload]);
-}
+function encodeInitEventRequest(connectionNumber) { return wrap(PTPIP.InitEventRequest, u32(connectionNumber)); }
+function decodeInitEventRequest(payload) { return { connectionNumber: readU32(payload, 0) }; }
+function encodeInitEventAck() { return wrap(PTPIP.InitEventAck, Buffer.alloc(0)); }
+function encodeInitFail(reason) { return wrap(PTPIP.InitFail, u32(reason)); }
+function decodeInitFail(payload) { return { reason: payload.length >= 4 ? readU32(payload, 0) : 0 }; }
+function encodeProbeRequest() { return wrap(PTPIP.ProbeRequest, Buffer.alloc(0)); }
+function encodeProbeResponse() { return wrap(PTPIP.ProbeResponse, Buffer.alloc(0)); }
 
-function decodeInitEventRequest(payload) {
-  return { connectionNumber: payload.readUInt32BE(0) };
-}
-
-function encodeInitEventAck() {
-  return Buffer.concat([u32(8), u32(PTPIP.InitEventAck)]);
-}
-
-function encodeInitFail(reason) {
-  const payload = u32(reason);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.InitFail), payload]);
-}
-
-function decodeInitFail(payload) {
-  return { reason: payload.length >= 4 ? payload.readUInt32BE(0) : 0 };
-}
-
-/** 构造 16 字节 GUID：4 字节前缀 + 12 字节随机（稳定持久化后重复使用）。 */
-function makeGuid(randomBytes) {
-  const g = Buffer.alloc(16);
-  g.writeUInt32BE(0x4e4d5001, 0); // "NMP\1" 标识本项目生成
-  Buffer.from(randomBytes).copy(g, 4, 0, 12);
-  return g;
-}
-
-/** OperationRequest 载荷：dataPhase 1; opcode; transactionId; params... */
+// ---------- 操作/数据/事件 ----------
+/** 载荷：dataPhase(u32) + opcode(u16) + transactionId(u32) + params(u32...) */
 function encodeOperationRequest(opcode, transactionId, params = [], dataPhase = 0) {
   const parts = [u32(dataPhase), u16(opcode), u32(transactionId)];
   for (const p of params) parts.push(u32(p));
-  const payload = Buffer.concat(parts);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.OperationRequest), payload]);
+  return wrap(PTPIP.OperationRequest, Buffer.concat(parts));
 }
-
-function u16(v) {
-  const b = Buffer.alloc(2);
-  b.writeUInt16BE(Number(v) & 0xffff, 0);
-  return b;
-}
-
 function decodeOperationRequest(payload) {
-  const dataPhase = payload.readUInt32BE(0);
-  const opcode = payload.readUInt16BE(4);
-  const transactionId = payload.readUInt32BE(6);
+  const dataPhase = readU32(payload, 0);
+  const opcode = readU16(payload, 4);
+  const transactionId = readU32(payload, 6);
   const params = [];
-  for (let off = 10; off + 4 <= payload.length; off += 4) params.push(payload.readUInt32BE(off));
+  for (let off = 10; off + 4 <= payload.length; off += 4) params.push(readU32(payload, off));
   return { dataPhase, opcode, transactionId, params };
 }
 
 function encodeOperationResponse(responseCode, transactionId, params = []) {
   const parts = [u16(responseCode), u32(transactionId)];
   for (const p of params) parts.push(u32(p));
-  const payload = Buffer.concat(parts);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.OperationResponse), payload]);
+  return wrap(PTPIP.OperationResponse, Buffer.concat(parts));
 }
-
 function decodeOperationResponse(payload) {
-  const responseCode = payload.readUInt16BE(0);
-  const transactionId = payload.readUInt32BE(2);
+  const responseCode = readU16(payload, 0);
+  const transactionId = readU32(payload, 2);
   const params = [];
-  for (let off = 6; off + 4 <= payload.length; off += 4) params.push(payload.readUInt32BE(off));
+  for (let off = 6; off + 4 <= payload.length; off += 4) params.push(readU32(payload, off));
   return { responseCode, transactionId, params };
 }
 
+/** Event 载荷：code(u16) + tx(u32) + params(u32...) */
 function encodeEvent(eventCode, transactionId, params = []) {
-  const parts = [u32(eventCode), u32(transactionId)];
+  const parts = [u16(eventCode), u32(transactionId)];
   for (const p of params) parts.push(u32(p));
-  const payload = Buffer.concat(parts);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.Event), payload]);
+  return wrap(PTPIP.Event, Buffer.concat(parts));
 }
-
 function decodeEvent(payload) {
-  const eventCode = payload.readUInt32BE(0);
-  const transactionId = payload.readUInt32BE(4);
+  const eventCode = readU16(payload, 0);
+  const transactionId = readU32(payload, 2);
   const params = [];
-  for (let off = 8; off + 4 <= payload.length; off += 4) params.push(payload.readUInt32BE(off));
+  for (let off = 6; off + 4 <= payload.length; off += 4) params.push(readU32(payload, off));
   return { eventCode, transactionId, params };
 }
 
+/** StartData（数据输入，相机→电脑）：tx(u32) + total(u32) + u32(0) */
 function encodeStartData(totalLength, transactionId) {
-  const payload = Buffer.concat([u32(totalLength), u32(transactionId)]);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.StartData), payload]);
+  return wrap(PTPIP.StartData, Buffer.concat([u32(transactionId), u32(totalLength), u32(0)]));
 }
-
 function decodeStartData(payload) {
-  return { totalLength: payload.readUInt32BE(0), transactionId: payload.readUInt32BE(4) };
+  if (payload.length >= 12) return { transactionId: readU32(payload, 0), totalLength: readU32(payload, 4) };
+  return { totalLength: readU32(payload, 0), transactionId: readU32(payload, 4) };
 }
 
-function encodeData(data, transactionId) {
-  const payload = Buffer.concat([u32(transactionId), data]);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.Data), payload]);
+function encodeData(data, transactionId) { return wrap(PTPIP.Data, Buffer.concat([u32(transactionId), data])); }
+function decodeData(payload) { return { transactionId: readU32(payload, 0), data: payload.subarray(4) }; }
+function encodeEndData(transactionId) { return wrap(PTPIP.EndData, u32(transactionId)); }
+function decodeEndData(payload) { return { transactionId: readU32(payload, 0), data: payload.subarray(4) }; }
+function encodeCancel(transactionId) { return wrap(PTPIP.Cancel, u32(transactionId)); }
+
+// ---------- 业务数据解析 ----------
+/** ObjectInfo（LE 字段；filename 在偏移 52，PTP 字符串） */
+function parseObjectInfo(buf) {
+  const filename = decodePtpString(buf, 52).value;
+  return {
+    storageId: readU32(buf, 0),
+    objectFormat: readU16(buf, 4),
+    size: readU32(buf, 8),
+    thumbSize: readU32(buf, 14),
+    imageWidth: readU32(buf, 26),
+    imageHeight: readU32(buf, 30),
+    parentObject: readU32(buf, 38),
+    filename,
+    captureDate: decodePtpString(buf, decodePtpString(buf, 52).next).value,
+  };
 }
 
-function decodeData(payload) {
-  return { transactionId: payload.readUInt32BE(0), data: payload.subarray(4) };
+/**
+ * 0x9010 (NEXT_TRANSFER) 响应数据（自动发送队列项）：
+ *  u8 flag | u32 handle | u8 pathLen | path（UTF-16LE, pathLen 个字符，含 NUL）| u32 size | PTP 日期字符串...
+ */
+function parseNextTransfer(buf) {
+  if (buf.length < 10) return null;
+  const flag = buf[0];
+  const handle = readU32(buf, 1);
+  const pathLen = buf[5];
+  const pathEnd = 6 + pathLen * 2;
+  if (pathEnd + 4 > buf.length) return null;
+  const rawPath = buf.subarray(6, pathEnd).toString('utf16le').replace(/\0+$/, '');
+  const size = readU32(buf, pathEnd);
+  let next = pathEnd + 4;
+  let creation = null;
+  let modification = null;
+  try { const r = decodePtpString(buf, next); creation = r.value; next = r.next; } catch { /* ignore */ }
+  try { const r = decodePtpString(buf, next); modification = r.value; } catch { /* ignore */ }
+  const name = rawPath.split('/').pop() || rawPath;
+  return { flag, handle, path: rawPath, filename: name, size, creationDate: creation, modificationDate: modification };
 }
 
-function encodeEndData(transactionId) {
-  const payload = u32(transactionId);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.EndData), payload]);
-}
-
-function decodeEndData(payload) {
-  return { transactionId: payload.readUInt32BE(0) };
-}
-
-function encodeCancel(transactionId) {
-  const payload = u32(transactionId);
-  return Buffer.concat([u32(payload.length + 8), u32(PTPIP.Cancel), payload]);
-}
-function decodeCancel(payload) {
-  return { transactionId: payload.readUInt32BE(0) };
+/** 0x90C7 (GetEvent) 数据：u16 count + count × { u16 code, u32 param } */
+function parseEventList(buf) {
+  const out = [];
+  if (buf.length < 2) return out;
+  const count = readU16(buf, 0);
+  for (let i = 0; i < count; i++) {
+    const o = 2 + i * 6;
+    if (o + 6 > buf.length) break;
+    out.push({ eventCode: readU16(buf, o), params: [readU32(buf, o + 2)] });
+  }
+  return out;
 }
 
 module.exports = {
-  PTPIP, PTP, NIKON, NIKON_EVENTS, PtpError,
-  u16, u32,
+  PTPIP, PTP, PtpError,
+  u16, u32, readU16, readU32,
   encodePtpString, decodePtpString,
-  tryParsePacket, splitPackets,
+  wrap, tryParsePacket, splitPackets,
+  makeGuid, randomGuid,
   encodeInitCommandRequest, decodeInitCommandRequest,
   encodeInitCommandAck, decodeInitCommandAck,
   encodeInitEventRequest, decodeInitEventRequest,
   encodeInitEventAck, encodeInitFail, decodeInitFail,
-  makeGuid,
+  encodeProbeRequest, encodeProbeResponse,
   encodeOperationRequest, decodeOperationRequest,
   encodeOperationResponse, decodeOperationResponse,
   encodeEvent, decodeEvent,
   encodeStartData, decodeStartData,
   encodeData, decodeData,
-  encodeEndData, decodeEndData,
-  encodeCancel, decodeCancel,
+  encodeEndData, decodeEndData, encodeCancel,
+  parseObjectInfo, parseNextTransfer, parseEventList,
 };

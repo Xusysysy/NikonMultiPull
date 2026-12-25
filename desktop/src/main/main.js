@@ -95,13 +95,13 @@ function registerIpc() {
     return list;
   });
 
-  ipcMain.handle('camera:pair', async (_e, { cameraId, pin }) => {
+  ipcMain.handle('camera:pair', async (_e, { cameraId }) => {
     const actor = manager.cameras.get(cameraId);
     if (!actor) return { ok: false, error: '相机不存在' };
-    if (!pin || !/^\d{2,8}$/.test(String(pin).trim())) return { ok: false, error: 'PIN 需为 2~8 位数字' };
     try {
-      const r = await actor.pair(String(pin).trim());
-      return { ok: true, guid: r.guidHex, name: r.friendlyName };
+      // 相机需停留在「连接到计算机」配对界面：0x952B → 0x935A(0x2001)，PIN 在相机屏幕显示，不经网络传输
+      const r = await actor.pair();
+      return { ok: true, guid: r.guidHex, name: r.cameraName };
     } catch (err) {
       return { ok: false, error: err.message, code: err.code };
     }
@@ -112,7 +112,6 @@ function registerIpc() {
     if (!actor) return false;
     actor.profile.autoPull = !!enabled;
     manager.save();
-    if (enabled && actor.session) manager.scheduleDownload(actor);
     broadcast();
     return true;
   });
@@ -142,14 +141,14 @@ function registerIpc() {
     fakeCameras.length = 0;
     const created = [];
     for (let i = 0; i < count; i++) {
-      const fc = new FakeCamera({ name: `Nikon Z6II 仿真#${i + 1}`, serial: `FAKE-000${i + 1}`, pin });
+      const fc = new FakeCamera({ name: `Nikon Z6III 仿真#${i + 1}`, serial: `FAKE-000${i + 1}`, pin });
       // 端口冲突自动重试（上一轮仿真可能刚释放端口）
       for (let attempt = 0; ; attempt++) {
         try { await fc.start(0); break; }
         catch (e) { if (attempt >= 4) throw e; await new Promise((r) => setTimeout(r, 150)); }
       }
       fakeCameras.push(fc);
-      // 每台相机放一个待拍对象：延迟 800ms 就绪，模拟"拍完立即 ObjectAdded"
+      // 每台相机放一个待拍对象：延迟 800ms 就绪，模拟"拍完立即 ObjectAdded"，并进入自动发送队列
       const h = fc.addObject(`DSC_${String(1000 + i)}.JPG`, size, { readyAfterMs: 800 });
       fc.emitObjectAdded(h, 600 + i * 200);
       const actor = manager.addCamera({ host: '127.0.0.1', port: fc.port, name: fc.name, serial: fc.serial, id: `fake-${i + 1}` });
@@ -158,7 +157,7 @@ function registerIpc() {
       created.push({ cameraId: actor.profile.id, port: fc.port, name: fc.name, pin });
     }
     manager.save();
-    manager.log('info', `仿真模式：已启动 ${count} 台 Fake 相机（PIN=${pin}），请逐台输入 PIN 配对`);
+    manager.log('info', `仿真模式：已启动 ${count} 台 Fake 相机，请逐台点「配对」（仿真相机默认 PIN=1234，仅界面显示）`);
     return { ok: true, cameras: created, pin };
   });
 

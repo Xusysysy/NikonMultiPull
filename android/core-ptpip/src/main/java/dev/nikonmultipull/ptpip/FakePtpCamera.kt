@@ -2,54 +2,64 @@ package dev.nikonmultipull.ptpip
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.IOException
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
- * Fake PTP/IP 多相机测试服务器（JVM 端，用于单元/集成测试）。
- *
- * 模拟行为（与桌面端 Node FakeCamera 同一协议契约）：
- *  - 握手：InitCommandRequest → InitCommandAck；未配对且无 PIN → InitFail(0x2005)；PIN 错 → InitFail(0x200F)
- *    friendlyName == "pin:<PIN>" 时校验 PIN 并记住该 GUID（持久化配对）
- *  - 命令：OpenSession / CloseSession / GetDeviceInfo / GetObjectHandles / GetObjectInfo(未就绪→InvalidObjectHandle) /
- *          GetObject（StartData/Data/EndData，512KB 分块）、Nikon GetEvent(0x90C7)
- *  - 事件：ObjectAdded 经事件通道（InitEventRequest 登记的 socket）下发；GetEvent 轮询时下发到期事件
- *  - 故障注入：readyAfterMs（对象未就绪）、failDownloadAfterBytes（下载中断，断开连接）、
- *             dropConnections()（断线）、setObjectAddedDelay 由调用方控制 emitObjectAdded(handle, delayMs)
+ * Fake PTP/IP 相机（JVM 集成测试用），模拟真实 Z6III "连接到计算机" 模式（小端协议）：
+ *  - 握手 InitCommandRequest/Ack/InitFail；事件通道 InitEventRequest→InitEventAck；ProbeRequest→ProbeResponse
+ *  - 配对：0x952B →（相机屏幕显示 PIN）→ 0x935A(0x2001) 确认，相机记住该 GUID
+ *  - 未解锁对象：GetObjectInfo/GetObject 返回 0x200F(AccessDenied)
+ *  - 自动发送队列：0x9010(NEXT_TRANSFER, 0x2001) 取出队首并解锁；随后 0x1008 可读，
+ *    0x101B(GetPartialObject, handle, offset, size) 按偏移读取
+ *  - 事件：ObjectAdded 推送到事件通道，同时可用 0x90C7 GetEvent 轮询（客户端按 handle 去重）
+ *  - 故障注入：readyAfterMs（未就绪）、failDownloadAfterBytes（0x101B 累计读达阈值后断开连接）、dropConnections()
  */
 class FakePtpCamera(
-    val name: String = "Nikon Z6II",
+    val name: String = "Nikon Z6III",
     val serial: String = "FAKE-" + (1000..9999).random(),
     val pin: String = "1234",
-    private val eventPollTimeoutMs: Int = 1200,
+    private val eventPollTimeoutMs: Int = 800,
 ) {
-    data class FakeObject(val handle: Int, val filename: String, val data: ByteArray, val readyAt: Long)
+    data class FakeObject(val handle: Int, val filename: String, val data: ByteArray, val readyAt: Long, @Volatile var unlocked: Boolean = false)
 
     private val server = ServerSocket(0)
     val port: Int get() = server.localPort
     private val objects = ConcurrentHashMap<Int, FakeObject>()
     private val nextHandle = AtomicInteger(1)
-    private val pairedByGuid = ConcurrentHashMap<String, String>() // guidHex -> pin
+    val pairedGuids: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val queue = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+    private val nextTransferWaiters = CopyOnWriteArrayList<CountDownLatch>()
     private val eventQueue = CopyOnWriteArrayList<EventEntry>()
     private val clientSockets = CopyOnWriteArrayList<Socket>()
     private val eventSockets = ConcurrentHashMap<Int, Socket>()
 
+    @Volatile var pairingMode: Boolean = true
+    @Volatile private var pendingGuid: String? = null
     @Volatile var failDownloadAfterBytes: Int? = null
+    @Volatile private var servedForInterrupt: Int = 0
+    @Volatile private var downloadInProgress: Pair<Int, Int>? = null
+    @Volatile var requeueOnDisconnect: Boolean = true
+    @Volatile var nextTransferTimeoutMs: Int = 1500
     @Volatile var running = true
     val stats = Stats()
     private var acceptThread: Thread? = null
 
-    data class EventEntry(val eventCode: Int, val params: List<Int>, val at: Long)
+    data class EventEntry(val eventCode: Int, val params: List<Int>, val at: Long, @Volatile var pushed: Boolean = false)
     class Stats {
         val initRequests = AtomicInteger()
         val commands = AtomicInteger()
         val eventPolls = AtomicInteger()
+        val nextTransfers = AtomicInteger()
+        val partialReads = AtomicInteger()
         val downloads = AtomicInteger()
     }
 
@@ -72,51 +82,77 @@ class FakePtpCamera(
         clientSockets.forEach { runCatching { it.close() } }
         clientSockets.clear()
         eventSockets.clear()
+        nextTransferWaiters.forEach { it.countDown() }
+        nextTransferWaiters.clear()
     }
 
-    /** 模拟断线：杀掉所有连接（相机仍在线，客户端可重连） */
+    /** 模拟断线：杀掉现有连接（相机仍在线，客户端可重连）；未下完的队首对象放回队列（测试续传） */
     fun dropConnections() {
         clientSockets.forEach { runCatching { it.close() } }
         clientSockets.clear()
         eventSockets.clear()
+        nextTransferWaiters.forEach { it.countDown() }
+        nextTransferWaiters.clear()
+        requeueInProgress()
     }
 
-    fun addObject(filename: String, size: Int, readyAfterMs: Long = 0, data: ByteArray? = null): Int {
+    private fun requeueInProgress() {
+        val p = downloadInProgress ?: return
+        val obj = objects[p.first] ?: return
+        if (p.second < obj.data.size) {
+            obj.unlocked = false
+            if (!queue.contains(obj.handle)) queue.add(obj.handle)
+            emitObjectAdded(obj.handle, 0) // 模拟相机重新入队并通知（客户端重连后经 0x90C7 轮询得到）
+        }
+        downloadInProgress = null
+        servedForInterrupt = 0
+        wakeNextTransfer()
+    }
+
+    fun addObject(filename: String, size: Int, readyAfterMs: Long = 0, queued: Boolean = true, data: ByteArray? = null): Int {
         val handle = nextHandle.getAndIncrement()
         objects[handle] = FakeObject(handle, filename, data ?: jpegBytes("$serial:$handle", size), System.currentTimeMillis() + readyAfterMs)
+        if (queued) {
+            queue.add(handle)
+            stats.downloads.incrementAndGet()
+            wakeNextTransfer()
+        }
         return handle
     }
 
-    /** 测试辅助：取对象的期望内容 */
     fun contentOf(handle: Int): ByteArray = objects[handle]?.data ?: ByteArray(0)
 
     fun emitObjectAdded(handle: Int, delayMs: Long = 0) {
-        eventQueue += EventEntry(Ptp.ObjectAdded, listOf(handle), System.currentTimeMillis() + delayMs)
+        val ev = EventEntry(Ptp.ObjectAdded, listOf(handle), System.currentTimeMillis() + delayMs)
+        eventQueue += ev
+        thread(isDaemon = true) {
+            if (delayMs > 0) Thread.sleep(delayMs)
+            ev.pushed = true
+            pushToEventSockets(ev.eventCode, ev.params)
+        }
     }
 
     fun emitEvent(eventCode: Int, params: List<Int>, delayMs: Long = 0) {
-        eventQueue += EventEntry(eventCode, params, System.currentTimeMillis() + delayMs)
+        val ev = EventEntry(eventCode, params, System.currentTimeMillis() + delayMs)
+        eventQueue += ev
+        thread(isDaemon = true) {
+            if (delayMs > 0) Thread.sleep(delayMs)
+            ev.pushed = true
+            pushToEventSockets(eventCode, params)
+        }
     }
 
-    /** 立即把到期事件推到已登记的事件通道（模拟相机异步推送，不依赖 GetEvent 轮询） */
-    fun flushEvents() {
-        val ready = takeReady()
-        if (ready.isNotEmpty()) pushToEventSockets(ready)
+    private fun wakeNextTransfer() {
+        val it = nextTransferWaiters.iterator()
+        while (it.hasNext()) { it.next().countDown() }
     }
 
-    private fun takeReady(): List<EventEntry> {
-        val now = System.currentTimeMillis()
-        val ready = eventQueue.filter { it.at <= now }
-        if (ready.isNotEmpty()) eventQueue.removeAll(ready.toSet())
-        return ready
-    }
-
-    private fun pushToEventSockets(events: List<EventEntry>) {
+    private fun pushToEventSockets(code: Int, params: List<Int>) {
         for ((_, sock) in eventSockets) {
             if (sock.isClosed) continue
             runCatching {
                 val out = BufferedOutputStream(sock.getOutputStream())
-                for (e in events) { out.write(Frames.event(e.eventCode, 0, e.params)); out.flush() }
+                out.write(Frames.event(code, 0, params)); out.flush()
             }
         }
     }
@@ -125,127 +161,190 @@ class FakePtpCamera(
         socket.tcpNoDelay = true
         val input = BufferedInputStream(socket.getInputStream())
         val out = BufferedOutputStream(socket.getOutputStream())
-        var connId = 0
-        var isEvent = false
+        val reader = FrameReader()
+        val state = ClientState(socket, out)
         try {
+            val buf = ByteArray(8192)
             while (running && !socket.isClosed) {
-                val f = readFrame(input) ?: break
-                when (f.type) {
-                    PtpIp.InitCommandRequest -> {
-                        stats.initRequests.incrementAndGet()
-                        val payload = f.payload
-                        val guid = payload.copyOfRange(0, 16)
-                        val (friendly) = Buf.decodePtpString(payload, 16)
-                        val hex = guid.toHex()
-                        val pinMatch = Regex("^pin:(.*)$").find(friendly)
-                        val known = pairedByGuid.containsKey(hex)
-                        if (pinMatch != null) {
-                            if (pinMatch.groupValues[1] == pin) {
-                                pairedByGuid[hex] = pin
-                                connId = ThreadLocalRandom.current().nextInt(Int.MAX_VALUE) + 1
-                                out.write(Frames.initCommandAck(connId, guid16(), name)); out.flush()
-                            } else {
-                                out.write(Frames.initFail(0x200f)); out.flush()
-                            }
-                        } else if (known) {
-                            connId = ThreadLocalRandom.current().nextInt(Int.MAX_VALUE) + 1
-                            out.write(Frames.initCommandAck(connId, guid16(), name)); out.flush()
-                        } else {
-                            out.write(Frames.initFail(0x2005)); out.flush()
-                        }
-                    }
-                    PtpIp.InitEventRequest -> {
-                        isEvent = true
-                        eventSockets[Buf.readU32(f.payload, 0)] = socket
-                        out.write(Frames.initEventAck()); out.flush()
-                        val ready = takeReady()
-                        if (ready.isNotEmpty()) pushToEventSockets(ready)
-                    }
-                    PtpIp.OperationRequest -> {
-                        if (isEvent) continue
-                        stats.commands.incrementAndGet()
-                        val req = Frames.decodeOperationRequest(f.payload)
-                        handleOperation(req, out, socket)
-                    }
-                }
+                val n = input.read(buf)
+                if (n < 0) break
+                for (f in reader.push(buf, 0, n)) onPacket(state, f)
             }
         } catch (_: Exception) {
         } finally {
             runCatching { socket.close() }
             clientSockets.remove(socket)
             eventSockets.values.removeIf { it === socket }
+            if (requeueOnDisconnect) requeueInProgress()
         }
     }
 
-    private fun handleOperation(req: Frames.OperationRequest, out: BufferedOutputStream, socket: Socket) {
+    private class ClientState(val socket: Socket, val out: BufferedOutputStream) {
+        var connId: Int = 0
+        var isEventChannel: Boolean = false
+        var sessionOpen: Boolean = false
+    }
+
+    private fun send(st: ClientState, bytes: ByteArray) {
+        if (st.socket.isClosed) return
+        synchronized(st.out) { st.out.write(bytes); st.out.flush() }
+    }
+
+    private fun onPacket(st: ClientState, f: Frame) {
+        when (f.type) {
+            PtpIp.InitCommandRequest -> {
+                stats.initRequests.incrementAndGet()
+                val payload = f.payload
+                val guid = payload.copyOfRange(0, 16)
+                val hex = guid.toHex()
+                val paired = pairedGuids.contains(hex)
+                if (paired) {
+                    st.connId = java.util.concurrent.ThreadLocalRandom.current().nextInt(Int.MAX_VALUE)
+                    send(st, Frames.initCommandAck(st.connId, randomGuid16(), name))
+                } else if (pairingMode) {
+                    pendingGuid = hex
+                    st.connId = java.util.concurrent.ThreadLocalRandom.current().nextInt(Int.MAX_VALUE)
+                    send(st, Frames.initCommandAck(st.connId, randomGuid16(), name))
+                } else {
+                    send(st, Frames.initFail(1))
+                }
+            }
+            PtpIp.InitEventRequest -> {
+                st.isEventChannel = true
+                st.connId = Buf.readU32(f.payload, 0)
+                eventSockets[st.connId] = st.socket
+                send(st, Frames.initEventAck())
+            }
+            PtpIp.ProbeRequest -> send(st, Frames.probeResponse())
+            PtpIp.OperationRequest -> {
+                if (st.isEventChannel) return
+                stats.commands.incrementAndGet()
+                handleOperation(st, Frames.decodeOperationRequest(f.payload))
+            }
+        }
+    }
+
+    private fun randomGuid16(): ByteArray = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+
+    private fun handleOperation(st: ClientState, req: Frames.OperationRequest) {
         val tx = req.transactionId
-        fun send(b: ByteArray) { out.write(b); out.flush() }
-        fun resp(code: Int, params: List<Int> = emptyList()) = send(Frames.operationResponse(code, tx, params))
+        fun resp(code: Int, params: List<Int> = emptyList()) = send(st, Frames.operationResponse(code, tx, params))
         fun sendData(data: ByteArray) {
-            send(Frames.startData(data.size, tx)); send(Frames.data(data, tx)); send(Frames.endData(tx))
+            send(st, Frames.startData(data.size, tx))
+            send(st, Frames.data(data, tx))
+            send(st, Frames.endData(tx))
         }
         when (req.opcode) {
-            Ptp.OpenSession -> resp(Ptp.OK)
+            Ptp.OpenSession -> { st.sessionOpen = true; resp(Ptp.OK) }
             Ptp.CloseSession -> resp(Ptp.OK)
             Ptp.GetDeviceInfo -> {
-                // 与 Node FakeCamera 一致：u16 + 厂商字符串 + 型号字符串 + 序列号字符串 + u16
-                sendData(
-                    Buf.concat(
-                        Buf.u16(100), Buf.encodePtpString("Nikon"), Buf.encodePtpString(name),
-                        Buf.encodePtpString(serial), Buf.u16(0),
-                    ),
-                )
+                sendData(Buf.concat(Buf.u16(100), Buf.encodePtpString("Nikon"), Buf.encodePtpString(name), Buf.encodePtpString(serial)))
+                resp(Ptp.OK)
+            }
+            Ptp.PairRequest -> {
+                val pg = pendingGuid
+                if (pg == null) { resp(Ptp.GeneralError); return }
+                sendData(byteArrayOf(0x04, 0x00, 0x00, 0x00, 0x06, 0x02, 0x01, 0x00))
+                resp(Ptp.OK)
+            }
+            Ptp.PairConfirm -> {
+                val pg = pendingGuid
+                if (pg == null || req.params.getOrNull(0) != Ptp.OK) { resp(Ptp.ParameterNotSupported); return }
+                pairedGuids.add(pg)
+                pendingGuid = null
                 resp(Ptp.OK)
             }
             Ptp.GetObjectHandles -> {
                 val hs = objects.keys.sorted()
-                sendData(hs.fold(ByteArray(0)) { acc, h -> Buf.concat(acc, Buf.u32(h)) })
+                var data = Buf.u32(hs.size)
+                for (h in hs) data = Buf.concat(data, Buf.u32(h))
+                sendData(data)
                 resp(Ptp.OK)
             }
             Ptp.GetObjectInfo -> {
-                val obj = objects[req.params[0]]
-                if (obj == null || System.currentTimeMillis() < obj.readyAt) { resp(Ptp.InvalidObjectHandle); return }
+                val obj = objects[req.params.getOrNull(0) ?: -1]
+                if (obj == null) { resp(Ptp.InvalidObjectHandle); return }
+                if (!obj.unlocked) { resp(Ptp.AccessDenied); return } // 未进入自动发送队列/未解锁
+                if (System.currentTimeMillis() < obj.readyAt) { resp(Ptp.InvalidObjectHandle); return }
                 sendData(encodeObjectInfo(ObjectInfo(0x00010001, 0x3801, obj.data.size, 4000, 3000, 0, obj.filename)))
                 resp(Ptp.OK)
             }
-            Ptp.GetObject -> {
-                val obj = objects[req.params[0]]
-                if (obj == null || System.currentTimeMillis() < obj.readyAt) { resp(Ptp.InvalidObjectHandle); return }
-                stats.downloads.incrementAndGet()
-                val total = obj.data.size
-                val limit = failDownloadAfterBytes?.let { minOf(it, total) } ?: total
-                val dropAfter = limit < total
-                send(Frames.startData(total, tx))
-                val chunk = 512 * 1024
-                var off = 0
-                while (off < limit) {
-                    if (socket.isClosed) return
-                    val end = minOf(limit, off + chunk)
-                    send(Frames.data(obj.data.copyOfRange(off, end), tx))
-                    off = end
+            Ptp.GetPartialObject -> {
+                val handle = req.params.getOrNull(0) ?: -1
+                val offset = req.params.getOrNull(1) ?: 0
+                val want = req.params.getOrNull(2) ?: 0
+                val obj = objects[handle]
+                if (obj == null) { resp(Ptp.InvalidObjectHandle); return }
+                if (!obj.unlocked) { resp(Ptp.AccessDenied); return }
+                if (System.currentTimeMillis() < obj.readyAt) { resp(Ptp.InvalidObjectHandle); return }
+                val limit = failDownloadAfterBytes
+                if (limit != null && servedForInterrupt >= limit) {
+                    runCatching { st.socket.close() } // 已达中断阈值：断开连接
+                    return
                 }
-                if (dropAfter) { runCatching { socket.close() }; return }
-                send(Frames.endData(tx))
+                stats.partialReads.incrementAndGet()
+                var len = minOf(want, maxOf(0, obj.data.size - offset))
+                if (limit != null) {
+                    val remain = maxOf(0, limit - servedForInterrupt)
+                    if (remain < len) len = remain
+                }
+                val chunk = obj.data.copyOfRange(offset, offset + len)
+                sendData(chunk)
+                servedForInterrupt += len
+                downloadInProgress = handle to (offset + len)
+                if (offset + len >= obj.data.size) downloadInProgress = null
+                resp(Ptp.OK)
+                if (limit != null && servedForInterrupt >= limit && offset + len < obj.data.size) {
+                    thread(isDaemon = true) { Thread.sleep(20); runCatching { st.socket.close() } }
+                }
+            }
+            Ptp.NextTransfer -> {
+                if (req.params.getOrNull(0) != Ptp.OK) { resp(Ptp.ParameterNotSupported); return }
+                stats.nextTransfers.incrementAndGet()
+                if (tryTakeAndSend(st, tx)) return
+                val latch = CountDownLatch(1)
+                nextTransferWaiters += latch
+                try { latch.await(nextTransferTimeoutMs.toLong(), TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+                nextTransferWaiters.remove(latch)
+                if (!tryTakeAndSend(st, tx)) resp(Ptp.DeviceBusy)
+            }
+            Ptp.GetEvent -> {
+                stats.eventPolls.incrementAndGet()
+                val now = System.currentTimeMillis()
+                val due = eventQueue.filter { it.at <= now }
+                eventQueue.removeAll(due.toSet())
+                val out = java.io.ByteArrayOutputStream()
+                out.write(Buf.u16(due.size))
+                for (e in due) { out.write(Buf.u16(e.eventCode)); out.write(Buf.u32(e.params.firstOrNull() ?: 0)) }
+                sendData(out.toByteArray())
                 resp(Ptp.OK)
             }
-            Ptp.NikonGetEvent -> {
-                stats.eventPolls.incrementAndGet()
-                val ready = takeReady()
-                if (ready.isNotEmpty()) { pushToEventSockets(ready); resp(Ptp.OK); return }
-                val deadline = System.currentTimeMillis() + eventPollTimeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    val rd = takeReady()
-                    if (rd.isNotEmpty()) { pushToEventSockets(rd); break }
-                    if (socket.isClosed) return
-                    Thread.sleep(15)
-                }
+            Ptp.GetStorageIDs -> {
+                sendData(Buf.concat(Buf.u32(1), Buf.u32(0x00010001)))
                 resp(Ptp.OK)
             }
             else -> resp(Ptp.OperationNotSupported)
         }
     }
 
-    private fun guid16(): ByteArray = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+    private fun tryTakeAndSend(st: ClientState, tx: Int): Boolean {
+        val handle = queue.poll() ?: return false
+        val obj = objects[handle] ?: return tryTakeAndSend(st, tx)
+        obj.unlocked = true
+        val rel = "DCIM/100NMP/${obj.filename}"
+        val path = (rel + "\u0000").toByteArray(Charsets.UTF_16LE)
+        val pathLen = path.size / 2
+        val record = Buf.concat(
+            byteArrayOf(2), Buf.u32(handle), byteArrayOf(pathLen.toByte()),
+            path, Buf.u32(obj.data.size),
+            Buf.encodePtpString("20261225T120000"), Buf.encodePtpString("20261225T120000"), Buf.encodePtpString(""),
+        )
+        send(st, Frames.startData(record.size, tx))
+        send(st, Frames.data(record, tx))
+        send(st, Frames.endData(tx))
+        send(st, Frames.operationResponse(Ptp.OK, tx))
+        return true
+    }
 
     companion object {
         fun jpegBytes(seed: String, size: Int): ByteArray {
@@ -255,26 +354,6 @@ class FakePtpCamera(
             var i = 0
             while (i < body.size) { System.arraycopy(digest, 0, body, i, minOf(digest.size, body.size - i)); i += digest.size }
             return head + body
-        }
-
-        private fun readFrame(input: BufferedInputStream): Frame? {
-            val header = ByteArray(8)
-            var got = 0
-            while (got < 8) {
-                val n = input.read(header, got, 8 - got)
-                if (n < 0) return null
-                got += n
-            }
-            val len = Buf.readU32(header, 0)
-            if (len < 8 || len > 64 * 1024 * 1024) return null
-            val payload = ByteArray(len - 8)
-            var p = 0
-            while (p < payload.size) {
-                val n = input.read(payload, p, payload.size - p)
-                if (n < 0) return null
-                p += n
-            }
-            return Frame(Buf.readU32(header, 4), payload)
         }
     }
 }

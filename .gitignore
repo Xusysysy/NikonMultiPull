@@ -14,3 +14,7 @@ release/
 *.apk.idsig
 !android/dist/
 !android/dist/*.apk
+
+desktop/.pair-guid
+desktop/out-real/
+desktop/.found-objects.json

@@ -96,14 +96,13 @@
   </div>
 </div>
 
-<!-- PIN 配对 -->
+<!-- 配对 -->
 <div id="modalPin" class="modal hidden">
   <div class="modal-box">
-    <h3 id="pinTitle">输入相机 PIN</h3>
-    <p class="hint">首次配对需要输入相机屏幕显示的 PIN（本项目约定：模拟相机默认 PIN=1234）。配对成功后 GUID 会保存，之后自动重连。</p>
-    <label>PIN<input id="pinInput" type="text" inputmode="numeric" maxlength="8" placeholder="1234" /></label>
+    <h3 id="pinTitle">配对照相机</h3>
+    <p class="hint">请先在相机上进入：网络菜单 → 连接到计算机（配对界面，相机屏幕会显示 PIN）。点击「开始配对」后，本机调用 0x952B → 0x935A 让相机记住本机 GUID；配对成功后以后启动会自动重连。</p>
     <div id="pinError" class="error"></div>
-    <div class="row right"><button id="pinCancel" class="btn ghost">取消</button><button id="pinOk" class="btn primary">配对</button></div>
+    <div class="row right"><button id="pinCancel" class="btn ghost">取消</button><button id="pinOk" class="btn primary">开始配对</button></div>
   </div>
 </div>
 
