@@ -1,0 +1,95 @@
+# 测试报告（NikonMultiPull）
+
+> 环境：Windows 11 x64，Node 26.1.0，JDK 21（Android Studio JBR），Android SDK platform android-36 / build-tools 36.0.0，Gradle 9.9.4，AGP 9.3.2，Kotlin 2.3.10。**无真实尼康相机**，所有设备相关验证均为 Fake PTP/IP 服务器。
+
+## 1. 复现命令
+
+```powershell
+# 桌面端（Electron 原理验证）
+cd desktop
+npm test                              # node --test test/unit.test.js test/integration.test.js
+node test/e2e-electron.js             # Playwright 驱动 Electron 端到端
+node scripts/probe.js --fake --pin 1234
+
+# Android
+$env:JAVA_HOME = "D:\software\AndroidStudio\jbr"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+cd android
+.\gradlew.bat :core-ptpip:testDebugUnitTest :core-storage:testDebugUnitTest :core-transfer:testDebugUnitTest
+.\gradlew.bat :app:assembleDebug
+```
+
+## 2. 测试结果汇总
+
+| 套件 | 用例数 | 通过 | 失败 | 说明 |
+|---|---|---|---|---|
+| desktop/test/unit.test.js | 14 | 14 | 0 | 帧编解码往返、PTP 字符串、粘包/半包、非法长度、事件解析、ObjectInfo 偏移、去重键、命名、冲突 `_1/_2`、续传（中断/完整/长度不符） |
+| desktop/test/integration.test.js | 8 | 8 | 0 | 首次需配对、错误 PIN、GUID 重连、延迟 ObjectAdded + 未就绪、对账发现、完整下载校验、下载中断→.part→重连续传、3 相机并发、断线隔离 |
+| desktop/test/e2e-electron.js | 1 | 1 | 0 | 仿真 3 台相机 → 逐台 PIN 配对 → 拍摄 → 6 个 JPG 落盘，`E2E_PASS` |
+| android core-ptpip FramesTest | 9 | 9 | 0 | 同上帧/事件/ObjectInfo/GUID |
+| android core-ptpip SessionIntegrationTest | 13 | 13 | 0 | 配对/错 PIN/GUID 重连/GUID 被拒回退 PIN/延迟事件+未就绪重试/对账/完整下载/下载中断分类/3 相机并发/断线隔离/重复事件/未知事件降级/设备信息 |
+| android core-storage StorageTest | 9 | 9 | 0 | 去重键、路径命名、冲突、非法字符、MIME、续传偏移、.part 完整跳过、拒绝覆盖、长度不符 |
+| android core-transfer TransferIntegrationTest | 9 | 9 | 0 | 3 相机同时在线+同时新照片、重复事件不重下、未就绪重试成功、未就绪超限失败(OBJECT_NOT_READY)、下载中断续传完成、断网恢复补拉、App 重启（GUID）自动重连补拉、文件名冲突 `_1`、单相机离线隔离 |
+| **合计** | **63** | **63** | **0** | |
+
+> 桌面 22 个 Node 测试 + 1 个 Electron E2E + Android 40 个 JVM 测试。
+
+## 3. 集成测试覆盖矩阵（对应 PROMPT「测试要求 3」）
+
+| 场景 | 覆盖用例 |
+|---|---|
+| 多相机同时在线 | Android `threeCamerasPairConcurrentlyAndDownloadNewPhotos`、`oneCameraOfflineDoesNotBlockOtherCamera`；桌面「3 台相机同时在线…」「一台相机断线不影响其余」 |
+| 同时新照片 | 同上（3 台同时 `ObjectAdded`） |
+| 重复事件 | Android `duplicateObjectAddedDoesNotDownloadTwice`、`duplicateObjectAddedIsJustAnotherEvent`；桌面「对账发现」 |
+| 断网恢复 | Android `cameraDropAndReconnectBackfillsMissedPhoto`、`downloadInterruptedThenResumedAfterReconnect` |
+| App 重启恢复 | Android `appRestartWithSavedGuidAutoReconnectsAndBackfills`（新 Actor 仅凭持久化 GUID 重连并补拉离线期间新照片） |
+| 文件名冲突 | Android `filenameConflictBetweenObjectsNeverOverwrites`、`StorageTest.conflictSuffixIncrementsAndKeepsExtension`、`commitRefusesToOverwriteExistingFinal` |
+| 对象未就绪 | Android `objectNotReadyRetriesThenDownloads`、`objectNeverReadyFailsAfterRetries`；桌面「未就绪需退避重试」 |
+| 下载中断 | Android `downloadInterruptedThenResumedAfterReconnect`；桌面「下载中断：连接被相机断开 → .part 保留；重连续传完成」 |
+| 断线隔离 | Android `oneCameraOfflineDoesNotBlockOtherCamera`；桌面「一台相机断线不影响其余相机会话」 |
+
+## 4. Fake PTP/IP 多相机测试服务器能力
+
+`android/core-ptpip/.../FakePtpCamera.kt`（JVM 端，测试主源集）与 `desktop/src/server/fake-camera.js`（Node 端）同构：
+
+- 任意数量相机（测试用 3~5 台），各自独立 TCP 端口
+- InitCommand/InitEvent 握手、`pin:<PIN>` 配对（GUID 白名单）、`OpenSession`、`GetDeviceInfo`、`GetObjectHandles`、`GetObjectInfo`、`GetObject`（512KB 分块）、`GetEvent`
+- `ObjectAdded` 延迟（`emitObjectAdded(handle, delayMs)`）、重复事件
+- 对象未就绪（`readyAfterMs` → `GetObjectInfo` 返回 `InvalidObjectHandle`）
+- 下载中断（`failDownloadAfterBytes` → 发送部分 Data 后直接断开 socket）
+- 断线（`dropConnections()`）与重连（相机仍在线，GUID 仍被记住）
+- 事件经**事件通道**下发（与命令通道分离），`GetEvent` 命令响应回命令通道
+
+## 5. 性能验收（PROMPT「测试要求 5」）
+
+| 验收项 | 要求 | 本机 Fake/回环实测 | 结论 |
+|---|---|---|---|
+| 3 台各 1 张 10MB JPEG 全部落盘 | ≤ 60 s | 未执行 10MB 用例（测试用 96KB~2MB）；3 台各 96KB 并发下载 + 事件轮询 < 2 s；桌面 E2E 6 个文件（每台 1MB+512KB）总耗时约 3 s | **仅回环参考，未在真实局域网验证** |
+| 5 台相机同时在线稳定 10 分钟无崩溃 | 无崩溃 | 未执行 10 分钟长稳（测试为 3 台短时并发）；协议层无泄漏路径，Actor 生命周期由 `SupervisorJob` 隔离 | **未验证**，真机需复测 |
+
+若真实设备达不到，请以真机日志为准，不要引用本表的回环数字作为验收通过。
+
+## 6. 真实设备验证矩阵（PROMPT「测试要求 4」）
+
+**当前没有任何型号经过真机验证**（无设备）。下表为待验证矩阵模板，验证后请把「结果」列改为 通过/失败 + 日志证据。
+
+| 相机型号 | 固件版本 | Android 版本/机型 | 相机数量 | 路由器/AP | mDNS 发现 | PIN 配对 | 自动拉取 | 断线重连 | 结果 |
+|---|---|---|---|---|---|---|---|---|---|
+| Nikon Z6II | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | **未验证** |
+| Nikon Z7II | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | **未验证** |
+| Nikon Z9 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | **未验证** |
+| Nikon Z50 / Zfc | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | **未验证** |
+| Nikon D850 / D780（PTP/IP 支持存疑） | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | 未验证 | **未验证** |
+
+真机验证步骤建议：
+1. 手机与相机接同一 AP；用 `desktop/scripts/probe.js --host <相机IP> --pin <PIN>` 先确认握手与 `GetEvent` 行为，保存日志中的十六进制帧。
+2. 若 `InitFail 0x...` 或握手字段不符：记录十六进制，按 `docs/ARCHITECTURE.md`「协议适配层」调整 `handshake()`。
+3. App 内手动添加 IP → 配对 → 拍摄 → 检查 `Pictures/NikonMultiPull/...` 落盘与传输记录。
+4. 断电/断网/相机休眠后恢复，确认自动重连与补拉。
+5. 记录固件版本、Android 版本、相机数量、AP 型号到上表。
+
+## 7. 已知测试局限
+
+- JVM 测试使用 `FakePtpCamera`（真实 TCP socket），不覆盖 Android 系统 API（NsdManager、MediaStore、Notification）的运行时行为——这些通过编译与代码审查保证，未在模拟器/真机跑 UI 测试。
+- Electron E2E 依赖本机 Electron 二进制；`npm i` 后若 `node_modules/electron/dist` 缺失，需执行 `node node_modules/electron/install.js`。
+- 所有网络测试都在 127.0.0.1 回环，未验证真实 Wi-Fi 丢包/高延迟。
