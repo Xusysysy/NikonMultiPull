@@ -92,13 +92,33 @@ android/
 - **GUID 稳定持久化**：配对成功即写入 DataStore（`CameraProfileStore`），之后 `connect(guidHex)` 不再生成随机 GUID。
 - **前台服务**：`PullService`（`foregroundServiceType="dataSync"`，Android 14+ 合规），通知实时显示在线相机数与正在下载数。
 
+## 真机实测（Nikon Z6III，2026-12-25）
+
+在真实设备（`10.234.123.133:15740`，相机名 `Z6_3_8026851`，网络菜单 → 连接到计算机 + 自动发送）上已跑通的链路，并把桌面端与 Android 端协议层改为同一套实测协议：
+
+- **帧格式**：该固件 PTP/IP 为**小端**（帧头 length/type、opcode u16、transactionId u32 全为 little-endian），与 CIPA 标准大端不同。
+- **配对**：相机处于「连接到计算机」配对界面时接受新 GUID；`OpenSession` 后调厂商操作码 **0x952B**（相机屏幕显示 PIN）→ **0x935A(0x2001)**，相机屏幕显示「配对完成」，记住该 GUID。PIN 只在相机屏幕显示，不经网络传输。
+- **重连**：用持久化 GUID 直接 `InitCommandRequest → InitCommandAck → 事件通道 → OpenSession`，无需再配对。
+- **自动发送下载**：「连接到计算机」模式下对卡片对象的 `GetObjectInfo`/`GetObject` 返回 **0x200F AccessDenied**（与官方 WTU 行为一致）。开启相机「自动发送」并用相机快门拍照后，相机把文件放入发送队列：
+  `ObjectAdded(0x4002) 事件 → 0x9010(NEXT_TRANSFER, 0x2001) 取队首记录(handle/路径/大小) → 0x1008 GetObjectInfo → 0x101B(GetPartialObject, 偏移+长度) 分块读取`。
+- **实测结果**：`0x9010` 取到 `DCIM/134SH___/DSC_0576.NEF`（16,589,312 字节），`0x101B` 分块下载完整，文件头 `II*\0`（TIFF/NEF）校验通过，sha256 `c6a66a78218e86496796737043141eed74bf2085b8d32e6a967f3ddfac5409e5`，相机屏幕显示「上传成功」。
+- **事件通道保活**：相机在事件通道会发 `ProbeRequest(13)`，需回 `ProbeResponse(14)`；客户端每 8s 也发一次 ProbeRequest。
+
+复现脚本（`desktop/scripts/`）：
+- `pair-probe.js`：0x952B/0x935A 配对探针
+- `verify-reconnect.js`：GUID 重连 + 句柄/设备信息验证
+- `queue-download.js`：0x9010 → 0x101B 真实下载
+- `real-camera-wait.js`：桌面端 CameraManager 全流程（等相机快门拍照并自动拉取）
+
+> 真机验证后，Android 端 `core-ptpip` / `core-transfer` 与桌面端同步改为小端 + 0x952B/0x935A + 0x9010/0x101B 流程；新 APK 已重新构建（`android/dist/NikonMultiPull-debug.apk`）。多相机同时真机、mDNS 扫描与 Android 端真机运行仍待在真机上补测。
+
 ## 与 PROMPT 的差异（如实说明）
 
 1. **targetSdk 35**：`app/build.gradle.kts` 显式设置 `targetSdk = 35`；本机仅装 `android-36` 平台，`compileSdk = 36`（AGP 9 要求 compileSdk ≥ targetSdk 即可）。构建成功。
 2. **AGP 9.3.2 + Gradle 9.9.4 + Kotlin 2.3.10**：AGP 9 内置 Kotlin 支持，模块不再应用 `org.jetbrains.kotlin.android` 插件。
-3. **PTP/IP 握手细节为“本项目约定”**：真实尼康机型的 InitCommand/PIN 协商字节序与字段有差异，本仓库把配对封装为 `friendlyName = "pin:<PIN>"` 的 InitCommandRequest 约定，并保留日志与适配层；真机验证时若不符只需改 `Session.handshake()` 与 `FakePtpCamera`，其余不受影响（见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)「协议适配层」）。
+3. **协议以实测为准**：最初按 CIPA 大端 + `pin:` 握手实现；真机（Z6III）实测后改为**小端 PTP/IP**，配对为 `0x952B → 0x935A(0x2001)`，下载为「自动发送队列」`0x9010 → 0x101B`（"连接到计算机" 模式下相机禁止卡片浏览，GetObjectInfo/GetObject 返回 0x200F）。该行为与开源项目 open-tether 对 Z6（固件 3.80）的记录一致（`docs`/参考来源见下）。
 4. **MediaStore 写入**：Android 10+ 用 `RELATIVE_PATH + IS_PENDING` 写 `Pictures/NikonMultiPull/...`；Android 8/9 写 App 专用外部目录 `Android/data/dev.nikonmultipull.app/files/Pictures/...`。
-5. **未做真实相机验证**：无真机，测试矩阵中全部型号标注「未验证」，并给出验证步骤。
+5. **真机覆盖范围**：仅 Z6III 单台验证了配对、GUID 重连、0x9010/0x101B 下载；多相机同时在线、Android 端运行、mDNS 发现与文件名/去重等仍以 Fake 服务器测试为准，真机矩阵中标「未验证」。
 
 ## 测试与验收
 

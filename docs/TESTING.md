@@ -93,3 +93,24 @@ cd android
 - JVM 测试使用 `FakePtpCamera`（真实 TCP socket），不覆盖 Android 系统 API（NsdManager、MediaStore、Notification）的运行时行为——这些通过编译与代码审查保证，未在模拟器/真机跑 UI 测试。
 - Electron E2E 依赖本机 Electron 二进制；`npm i` 后若 `node_modules/electron/dist` 缺失，需执行 `node node_modules/electron/install.js`。
 - 所有网络测试都在 127.0.0.1 回环，未验证真实 Wi-Fi 丢包/高延迟。
+
+## 8. 真机实测记录（2026-12-25，Nikon Z6III，单台）
+
+- 设备：IP 10.234.123.133:15740，相机广播名/设备名显示 Z6_3_8026851（固件版本未在菜单中记录，待补）。
+- 网络：相机与电脑同一路由器（STA），电脑 10.234.123.102。
+- 相机菜单：网络菜单 → 连接到计算机（配对界面/自动发送开启）。
+
+| 步骤 | 结果 | 证据 |
+|---|---|---|
+| 发现 15740 端口 | 通过 | TCP 连接成功（相机停在「连接到计算机」配对界面时） |
+| 小端 InitCommandRequest 握手 | 通过 | InitCommandAck conn=1，相机名 Z6_3_8026851 |
+| 0x952B → 0x935A(0x2001) 配对 | 通过 | 相机屏幕显示「配对完成」，GUID 4e4d5001…1841 被相机记住 |
+| 持久化 GUID 重连（无需 PIN） | 通过 | 直接 InitCommandAck → OpenSession OK → GetObjectHandles 返回 2177 个对象 |
+| 「连接到计算机」卡片浏览 | 被相机禁止 | GetObjectInfo/GetObject 对未排队对象返回 0x200F AccessDenied（与 open-tether 记录的 Z6 行为一致） |
+| 自动发送队列下载 | 通过 | 0x9010(0x2001) 返回 DCIM/134SH___/DSC_0576.NEF（16,589,312 字节，handle 0x09218240）；GetObjectInfo OK；0x101B 按 2MB 分块下载完整；文件头 `II*\0`（TIFF/NEF），sha256 c6a66a78218e86496796737043141eed74bf2085b8d32e6a967f3ddfac5409e5；相机屏幕显示「上传成功」 |
+| 多相机同时真机 | 未验证 | 仅一台真机 |
+| Android App 真机运行 | 未验证 | 仅有桌面端脚本与 Fake 服务器测试；APK 已构建 |
+| mDNS 自动发现 | 未验证 | 真机测试时使用手动 IP；mDNS 代码走 NsdManager _ptp._tcp |
+| 其他尼康型号 | 未验证 | 见第 6 节矩阵 |
+
+说明：Z6III 实测显示「连接到计算机」模式下必须依赖相机的「自动发送」队列（相机快门拍照入队）；远程触发（0x9207）的照片不会进入该队列（open-tether 对 Z6 的记录）。
