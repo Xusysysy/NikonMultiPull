@@ -129,3 +129,19 @@ cd android
 | 重连后是否重发 ObjectAdded | 实测**不重发**（相机队列里仍有未完成项时也一样）→ 代码改进：重连后若本地存在 PAUSED/DOWNLOADING 记录，则主动调用一次 0x9010 补拉 |
 
 剩余未验证：Android 真机运行（新 APK 已构建）、多台真机同时在线、mDNS 发现、文件名冲突真机表现（Fake 测试已覆盖）。
+
+## 10. 最终全流程检查（2026-12-25）
+
+| 检查项 | 命令/方法 | 结果 |
+|---|---|---|
+| 桌面端单元+集成测试 | cd desktop; npm test | 27/27 通过 |
+| Electron 端到端（3 台仿真相机：配对→预置照片→拍摄→自动下载 6 个 JPG） | 
+ode test/e2e-electron.js 连续 2 次 | 2/2 通过（E2E_PASS） |
+| 桌面端真机连接（已配对 GUID，无需 PIN） | 连接 10.234.123.133:15740 | 93 ms 完成握手，READY，camera=Z6_3_8026851 |
+| 真机自动拉取 + 断线续传 | 见第 9 节 | DSC_0578.NEF 18,888,192 B、DSC_0579.NEF 18,869,760 B（.part 偏移 2MB 续传）均完整落盘 |
+| Android 单元+集成测试 | gradlew :core-ptpip:testDebugUnitTest :core-storage:testDebugUnitTest :core-transfer:testDebugUnitTest | 43/43 通过（ptpip 24、storage 9、transfer 10） |
+| Android APK | gradlew :app:assembleDebug | 成功，ndroid/dist/NikonMultiPull-debug.apk（18.87 MB） |
+
+本轮全流程检查中发现并修复的两个稳定性问题（均在 Fake/仿真路径，不影响真机协议）：
+1. worker 唤醒丢失：worker 退出瞬间到达的新 ObjectAdded/重试提示可能不再触发 worker（桌面端与 Android 端的 kickWorker 均加了"退出后再检查一次"逻辑）。
+2. 仿真相机 prof ile 跨进程残留：上次运行的 ake-* 相机（旧 GUID/端口）被持久化并在重启后自动重连，导致新仿真相机出现双连接、下载被打断。现在 ake-* 不再从状态文件加载，ake:start 也会先清掉旧仿真相机。

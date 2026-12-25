@@ -139,6 +139,8 @@ function registerIpc() {
   ipcMain.handle('fake:start', async (_e, { count = 3, pin = '1234', size = 1024 * 1024 } = {}) => {
     for (const fc of fakeCameras) await fc.stop().catch(() => {});
     fakeCameras.length = 0;
+    // 清掉上一轮仿真相机（actor 可能还带着旧 GUID/端口在重连），再重建
+    for (const id of [...manager.cameras.keys()]) if (id.startsWith('fake-')) manager.removeCamera(id);
     const created = [];
     for (let i = 0; i < count; i++) {
       const fc = new FakeCamera({ name: `Nikon Z6III 仿真#${i + 1}`, serial: `FAKE-000${i + 1}`, pin });

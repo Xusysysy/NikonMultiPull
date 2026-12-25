@@ -218,7 +218,15 @@ class CameraActor {
   _kickWorker() {
     if (this.workerRunning || this.stopped) return;
     this.workerRunning = true;
-    this._workerLoop().catch((e) => this.log('error', `worker 异常: ${e.stack || e}`)).finally(() => { this.workerRunning = false; });
+    this._workerLoop()
+      .catch((e) => this.log('error', `worker 异常: ${e.stack || e}`))
+      .finally(() => {
+        this.workerRunning = false;
+        // 防止丢失唤醒：worker 退出瞬间若又有新提示/重试，立即重新拉起
+        if (!this.stopped && this.session && (this.pendingHints > 0 || this.retryHandles.length > 0)) {
+          this._kickWorker();
+        }
+      });
   }
 
   /** 传输 worker：处理手动重试队列；或按 ObjectAdded 提示调用 0x9010 取自动发送队列 */
@@ -396,8 +404,15 @@ class CameraManager extends EventEmitter {
     try {
       const raw = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       if (raw.settings) Object.assign(this.settings, raw.settings);
-      for (const p of raw.profiles || []) this.cameras.set(p.id, new CameraActor(this, p));
-      for (const r of raw.records || []) this.records.set(r.dedupeKey, r);
+      // 仿真相机（fake-*）是临时模拟，不跨进程持久化；否则重启后会带着旧 GUID/端口去重连新仿真相机
+      for (const p of raw.profiles || []) {
+        if (String(p.id).startsWith('fake-')) continue;
+        this.cameras.set(p.id, new CameraActor(this, p));
+      }
+      for (const r of raw.records || []) {
+        if (String(r.cameraId).startsWith('fake-')) continue;
+        this.records.set(r.dedupeKey, r);
+      }
       this.log('info', `已加载状态：${this.cameras.size} 台相机，${this.records.size} 条记录`);
     } catch { /* 首次运行 */ }
   }

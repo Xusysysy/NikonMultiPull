@@ -104,6 +104,8 @@ class CameraActor(
     private var connectJob: Job? = null
     private var workerJob: Job? = null
     @Volatile private var stopped = true
+    private val kickLock = Any()
+    @Volatile private var workerRunning = false
     private var downloaded = 0
     private var lastPhotoPath: String? = null
     private var lastError: String? = null
@@ -245,8 +247,19 @@ class CameraActor(
 
     private fun kickWorker() {
         val sc = scope ?: return
-        if (workerJob?.isActive == true) return
-        workerJob = sc.launch { drainQueue() }
+        synchronized(kickLock) {
+            if (workerRunning) return
+            workerRunning = true
+        }
+        workerJob = sc.launch {
+            try {
+                drainQueue()
+            } finally {
+                synchronized(kickLock) { workerRunning = false }
+                // 防止丢失唤醒：worker 退出瞬间若又有新提示/重试，立即重新拉起
+                if (!stopped && session != null && (pendingHints.get() > 0 || retryHandles.isNotEmpty())) kickWorker()
+            }
+        }
     }
 
     /** 下载 worker：按 ObjectAdded 提示调用 0x9010 取队列项；或处理手动重试 */
