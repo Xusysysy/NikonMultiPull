@@ -647,56 +647,54 @@ def new_guid_hex() -> str:
 
 # ---------- 接收循环 ----------
 def receive_loop(sess: NikonSession, out_dir: Path, watch_sec: float, chunk: int, exit_after_first: bool):
-    pending = 0
-    seen = set()
-    pending_guard = threading.Lock()
+    """等待自动发送队列并下载。
 
-    def enqueue(handle: int, source: str):
-        nonlocal pending
-        if handle in seen:
-            return
-        seen.add(handle)
-        pending += 1
-        print(f"[事件] ObjectAdded handle=0x{handle:08X}（{source}），待取队列 {pending}", flush=True)
-
-    print(f"[接收] 监听 {watch_sec:.0f} 秒：请在相机上（开启自动发送）用快门拍照；输出目录 {out_dir}", flush=True)
-    end = time.monotonic() + watch_sec
-    last_poll = 0.0
-    ok_count = 0
+    采用「0x9010 常驻挂起」模型（与官方 WTU 一致）：
+      - 连接就绪后立即发一次 0x9010 NEXT_TRANSFER(0x2001)，相机会阻塞到有文件入队再返回记录；
+      - 因此即使 ObjectAdded 事件丢失（例如文件在配对/重连期间入队、或相机界面已显示「正在上传」），
+        也能直接把队列里的文件取走并下载（0x1008 GetObjectInfo → 0x101B 分块 → .part 续传）；
+      - 下完一个后再次挂起 0x9010 取下一个（RAW+JPEG 会一条条给）。
+    注意：0x9010 挂起时不要断开连接（相机可能挂起，需开关一次相机 Wi-Fi 恢复）；想退出用 Ctrl+C 前先确保没有待发文件。
+    """
+    print(f"[接收] 已就绪：0x9010 已挂起等待相机自动发送队列；请用相机快门拍照（确认「自动发送」开启）", flush=True)
+    print(f"        输出目录 {out_dir}", flush=True)
+    end = None if (not watch_sec or watch_sec <= 0) else time.monotonic() + watch_sec
+    ok = 0
+    last_note = time.monotonic()
     while True:
-        now = time.monotonic()
-        # 事件通道
+        # 事件通道收到的事件只用于日志（下载由 0x9010 驱动）
         for code, params in sess.pop_events():
             if code == EVT_OBJECT_ADDED and params:
-                enqueue(params[0], "事件通道")
-        # 0x90C7 轮询
-        if now - last_poll >= 0.5 and now < end:
-            last_poll = now
-            try:
-                for code, param in sess.poll_events():
-                    if code == EVT_OBJECT_ADDED:
-                        enqueue(param, "0x90C7")
-            except Exception:
-                pass
-        # 取队列下载
-        if pending > 0:
-            pending -= 1
-            try:
-                rec = sess.next_transfer(timeout=60.0)
-            except TimeoutError:
-                print("[队列] 0x9010 超时（队列空/相机忙），稍后继续监听", flush=True)
-                rec = None
-            if rec:
-                print(f"[队列] 0x9010 -> {rec['path']} handle=0x{rec['handle']:08X} {rec['size']:,} 字节", flush=True)
-                if download_record(sess, rec, out_dir, chunk):
-                    ok_count += 1
-                    if exit_after_first:
-                        return ok_count
+                print(f"[事件] ObjectAdded handle=0x{params[0]:08X}（事件通道）", flush=True)
+        if end is not None:
+            remain = end - time.monotonic()
+            if remain <= 0:
+                print("[接收] 监听到期，结束", flush=True)
+                break
+            tmo = max(1.0, remain)
+        else:
+            tmo = 24 * 3600.0  # 一直等（相机会在有文件入队时立刻返回）
+        try:
+            rec = sess.next_transfer(timeout=tmo)
+        except TimeoutError:
+            # 只有 --watch 到期才会走到这里（或相机长时间无响应）
+            if end is None:
+                print("[等待] 0x9010 长时间无响应：继续等待（如相机界面已退出请重新进入「连接到计算机」）", flush=True)
             continue
-        if now >= end:
+        except Exception as e:
+            print(f"[队列] 0x9010 出错：{type(e).__name__}: {e}", flush=True)
             break
-        time.sleep(0.2)
-    return ok_count
+        if rec is None:
+            time.sleep(0.5)  # 相机返回非 OK（如 DeviceBusy）→ 稍后重试
+            continue
+        print(f"[队列] 0x9010 -> {rec['path']} handle=0x{rec['handle']:08X} {rec['size']:,} 字节", flush=True)
+        if download_record(sess, rec, out_dir, chunk):
+            ok += 1
+            if exit_after_first:
+                return ok
+        # 继续挂起 0x9010 取下一个
+        last_note = time.monotonic()
+    return ok
 
 
 # ---------- 主流程 ----------
@@ -706,7 +704,7 @@ def main():
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--guid", help="本机 GUID（32 位 hex）；缺省用 tools/.nikon_guid.json 或 desktop/.pair-guid")
     ap.add_argument("--pair", action="store_true", help="连接前先执行 0x952B→0x935A 配对（相机需停在「连接到计算机」配对界面）")
-    ap.add_argument("--watch", type=float, default=120.0, help="连接后监听秒数（默认 120）")
+    ap.add_argument("--watch", type=float, default=0.0, help="等待秒数；0=一直等（推荐，Ctrl+C 退出）。>0 到期自动退出：若此时 0x9010 仍挂起，退出可能让相机挂起（需开关一次相机 Wi‑Fi）")
     ap.add_argument("--out", help="输出目录（默认 <下载>/NikonMultiPull）")
     ap.add_argument("--chunk", type=int, default=1024 * 1024, help="0x101B 分块大小（默认 1MiB）")
     ap.add_argument("--first", action="store_true", help="收到 1 个文件后退出")
