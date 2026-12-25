@@ -1,3 +1,0 @@
-[state] CONNECTING
-[state] INIT
-[state] DISCONNECTED

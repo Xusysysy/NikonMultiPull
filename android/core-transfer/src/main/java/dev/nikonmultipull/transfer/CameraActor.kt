@@ -173,7 +173,7 @@ class CameraActor(
         }
     }
 
-    private fun onReady(sess: PtpIpSession) {
+    private suspend fun onReady(sess: PtpIpSession) {
         session = sess
         lastError = null
         updateState(CameraRuntimeState.ONLINE)
@@ -202,6 +202,16 @@ class CameraActor(
             }
         }
         startPolling(sess)
+        // 断线恢复补拉：若存在未完成（PAUSED/DOWNLOADING）记录，重连后主动取一次自动发送队列
+        // （相机重连后不一定重发 ObjectAdded；队列里若仍有未完成项，0x9010 会直接返回）
+        val hasPending = runCatching {
+            repository.all().any { it.cameraId == profile.id && (it.status == TransferStatus.PAUSED || it.status == TransferStatus.DOWNLOADING) }
+        }.getOrDefault(false)
+        if (hasPending) {
+            log("INFO", "检测到未完成下载记录，重连后主动查询相机自动发送队列")
+            pendingHints.incrementAndGet()
+            updateState(_status.value.state)
+        }
         kickWorker()
     }
 

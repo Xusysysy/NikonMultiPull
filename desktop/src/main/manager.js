@@ -125,6 +125,16 @@ class CameraActor {
       this.setState('ONLINE');
       this.log('info', `已连接 ${r.cameraName}（GUID ${this.profile.guidHex.slice(0, 8)}…）`);
       this._startPolling(session);
+      // 断线恢复补拉：若有未完成（PAUSED/DOWNLOADING）记录，重连后主动取一次自动发送队列
+      // （相机重连后不一定重发 ObjectAdded；队列里若仍有未完成项，0x9010 会直接返回）
+      const hasPending = [...this.manager.records.values()].some(
+        (rec) => rec.cameraId === this.profile.id && (rec.status === 'PAUSED' || rec.status === 'DOWNLOADING'),
+      );
+      if (hasPending) {
+        this.log('info', `检测到未完成下载记录，重连后主动查询相机自动发送队列`);
+        this.pendingHints++;
+        this.emitState();
+      }
       this._kickWorker();
     } catch (e) {
       try { await session.close(); } catch { /* ignore */ }
