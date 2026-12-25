@@ -12,5 +12,5 @@ android/*.iml
 desktop/out/
 release/
 *.apk.idsig
-
-android/dist/
+!android/dist/
+!android/dist/*.apk
