@@ -14,3 +14,7 @@ dependencyResolutionManagement {
 }
 rootProject.name = "NikonMultiPull"
 include(":core-ptpip")
+include(":core-storage")
+include(":core-data")
+include(":core-discovery")
+include(":core-transfer")

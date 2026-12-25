@@ -87,6 +87,9 @@ class FakePtpCamera(
         return handle
     }
 
+    /** 测试辅助：取对象的期望内容 */
+    fun contentOf(handle: Int): ByteArray = objects[handle]?.data ?: ByteArray(0)
+
     fun emitObjectAdded(handle: Int, delayMs: Long = 0) {
         eventQueue += EventEntry(Ptp.ObjectAdded, listOf(handle), System.currentTimeMillis() + delayMs)
     }
