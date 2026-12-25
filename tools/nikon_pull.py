@@ -466,76 +466,52 @@ def local_ipv4_addresses():
     return sorted(ip for ip in ips if not ip.startswith("127.") and not ip.startswith("169.254."))
 
 
-def probe_ptpip(host: str, port: int, guid_hex: str, timeout: float = 0.8):
-    """TCP 连上后发 InitCommandRequest：Ack -> 相机；InitFail -> 配对界面（未记住本 GUID）"""
-    try:
-        s = socket.create_connection((host, port), timeout=timeout)
-    except OSError:
-        return None
-    try:
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        conn = Conn(s)
-        conn.send(init_cmd_request(guid_hex, "NikonMultiPull-Scan"))
-        ft, p = conn.read_frame(timeout)
-        if ft == T_INIT_CMD_ACK:
-            _cid, cguid, cname, _ver = decode_init_ack(p)
-            return {"host": host, "port": port, "name": cname, "status": "paired", "guid": cguid}
-        if ft == T_INIT_FAIL:
-            return {"host": host, "port": port, "name": None, "status": "pairing", "guid": None}
-    except Exception:
-        return None
-    finally:
+def scan_port_open(hosts, port: int = DEFAULT_PORT, timeout: float = 1.0, workers: int = 48):
+    """并发 TCP 探活：只检查端口是否开放（不发 InitCommandRequest，避免相机把半开的握手当成一次失败连接）"""
+    def tcp_open(h, tmo):
         try:
-            s.close()
-        except Exception:
-            pass
-    return None
-
-
-def scan_network(guid_hex: str, port: int = DEFAULT_PORT, timeout: float = 0.25, workers: int = 128):
-    """枚举本机网段 -> 并发 TCP 15740 -> PTP/IP 握手确认。返回候选列表"""
-    hosts = []
-    cidrs = []
-    for ip in local_ipv4_addresses():
-        base = ip.rsplit(".", 1)[0]
-        cidrs.append(base + ".0/24")
-        hosts.extend(f"{base}.{i}" for i in range(1, 255))
-    # 去重；包含本机地址（本机 15740 若被其它程序/仿真占用也能发现，未占用时连接会立刻被拒绝，不拖慢扫描）
-    local = set(local_ipv4_addresses())
-    hosts = [h for h in dict.fromkeys(hosts)]
-    print(f"[扫描] 本机 IPv4: {', '.join(local_ipv4_addresses()) or '(无)'}", flush=True)
-    print(f"[扫描] 目标网段: {', '.join(cidrs)}，共 {len(hosts)} 个地址，端口 {port}，并发 {workers}", flush=True)
-
-    def tcp_open(h):
-        try:
-            s = socket.create_connection((h, port), timeout=timeout)
+            s = socket.create_connection((h, port), timeout=tmo)
             s.close()
             return h
         except OSError:
             return None
 
-    open_hosts = []
-    t0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(tcp_open, h) for h in hosts]
+    res = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(tcp_open, h, timeout) for h in hosts]
         for f in as_completed(futs):
             try:
                 r = f.result()
             except Exception:
                 r = None
             if r:
-                open_hosts.append(r)
-    print(f"[扫描] {time.monotonic() - t0:.1f}s 内发现 {len(open_hosts)} 个开放 {port} 的地址: {open_hosts or '(无)'}", flush=True)
+                res.append(r)
+    return res
 
-    found = []
-    for h in open_hosts:
-        c = probe_ptpip(h, port, guid_hex, timeout=1.2)
-        if c:
-            found.append(c)
-            print(f"[扫描] 发现 PTP/IP 相机 {h}:{port} -> {c['name'] or '(配对界面/未知型号)'} [{c['status']}]", flush=True)
-        else:
-            print(f"[扫描] {h}:{port} 端口开放但不是可识别的 PTP/IP 相机（忽略）", flush=True)
-    return found
+
+def scan_network(port: int = DEFAULT_PORT, timeout: float = 1.0, workers: int = 48):
+    """枚举本机各网卡所在 /24 -> 并发探测 15740 端口；两轮（第 2 轮超时更长，应对 Wi-Fi 冷启动高延迟）。
+
+    注意：扫描阶段不做 PTP/IP 握手 —— 相机同一时间只接受一个客户端，而且一个发了 InitCommand 又没走完
+    OpenSession 的连接会让相机把界面判为「连接失败」并退出。真正的握手只在连接阶段做一次。
+    """
+    ips = local_ipv4_addresses()
+    cidrs, hosts = [], []
+    for ip in ips:
+        base = ip.rsplit(".", 1)[0]
+        cidrs.append(base + ".0/24")
+        hosts.extend(f"{base}.{i}" for i in range(1, 255))
+    hosts = list(dict.fromkeys(hosts))
+    print(f"[扫描] 本机 IPv4: {', '.join(ips) or '(无)'}", flush=True)
+    print(f"[扫描] 目标网段: {', '.join(cidrs)}，共 {len(hosts)} 个地址，端口 {port}，并发 {workers}，单次超时 {timeout:.1f}s", flush=True)
+    t0 = time.monotonic()
+    open_hosts = scan_port_open(hosts, port, timeout, workers)
+    print(f"[扫描] 第 1 轮 {time.monotonic() - t0:.1f}s，开放 {port} 的地址: {open_hosts or '(无)'}", flush=True)
+    if not open_hosts:
+        t0 = time.monotonic()
+        open_hosts = scan_port_open(hosts, port, max(1.6, timeout * 1.6), max(16, workers // 2))
+        print(f"[扫描] 补扫 {time.monotonic() - t0:.1f}s，开放 {port} 的地址: {open_hosts or '(无)'}", flush=True)
+    return open_hosts
 
 
 # ---------- 文件落盘 ----------
@@ -737,6 +713,15 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
+    # 单实例锁：相机同一时间只接受一个客户端，避免两个脚本（或脚本 + 桌面 App）同时连导致相机「连接失败」退出界面
+    _lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        _lock.bind(("127.0.0.1", 47654))
+        _lock.listen(1)
+    except OSError:
+        print("[锁] 已有另一个 nikon_pull.py 在运行（同一时间只允许一个客户端连接相机）。请先结束它再运行。", flush=True)
+        return 5
+
     out_dir = Path(args.out) if args.out else (download_folder() / "NikonMultiPull")
     out_dir.mkdir(parents=True, exist_ok=True)
     guid_hex, guid_src = load_guid(args.guid)
@@ -746,59 +731,80 @@ def main():
     else:
         print(f"[GUID] 使用已保存 GUID: {guid_hex}（来源：{guid_src}）", flush=True)
 
-    # 1) 发现相机
-    candidates = []
+    # 1) 发现相机：只做 TCP 端口扫描（扫描阶段不发 PTP/IP 握手，避免半开握手让相机判「连接失败」退出界面）
     if args.host:
         print(f"[扫描] 直接探测 {args.host}:{args.port} ...", flush=True)
-        c = probe_ptpip(args.host, args.port, guid_hex, timeout=2.5)
-        if c:
-            candidates = [c]
-            print(f"[扫描] 发现 PTP/IP 相机 {c['host']}:{c['port']} -> {c['name'] or '(配对界面/未知型号)'} [{c['status']}]", flush=True)
-        else:
-            print(f"[扫描] {args.host}:{args.port} 不是可连的 PTP/IP 相机（端口关闭/超时/握手失败）", flush=True)
+        hosts = scan_port_open([args.host], args.port, timeout=3.0, workers=1)
+        if not hosts:
+            print(f"[扫描] {args.host}:{args.port} 端口未开放（相机不在「连接到计算机」界面，或已休眠/退出）", flush=True)
+            return 2
     else:
-        candidates = scan_network(guid_hex, args.port)
-    if not candidates:
-        print("\n[结果] 未发现相机。请确认：\n"
-              "  1) 相机与电脑在同一 Wi-Fi 网段；\n"
-              "  2) 相机已进入：网络菜单 → 连接到计算机（相机屏幕显示 IP 与「正在连接到计算机」/配对界面），保持停留不要退出/休眠；\n"
-              "  3) 该界面下 15740 端口才会开放（可先用 ping / Test-NetConnection <相机IP> -Port 15740 验证）。", flush=True)
-        return 2
+        hosts = scan_network(args.port)
+        if not hosts:
+            print("\n[结果] 未发现相机。请确认：\n"
+                  "  1) 相机与电脑在同一 Wi-Fi 网段；\n"
+                  "  2) 相机已进入：网络菜单 → 连接到计算机（相机屏幕显示相机名/正在连接/配对界面），保持停留不要退出/休眠；\n"
+                  "  3) 该界面下 15740 端口才会开放（可先用 ping / Test-NetConnection <相机IP> -Port 15740 验证）。", flush=True)
+            return 2
 
-    # 2) 选择相机并连接
-    selected = None
-    for c in candidates:
-        if c["status"] == "paired" or args.host:
-            selected = c
-            break
-    if selected is None:
-        selected = candidates[0]
-
-    sess = NikonSession(selected["host"], selected["port"], verbose=not args.quiet)
-    connected = False
-    try:
+    # 2) 连接：同一时间只建立一条会话；失败（相机还在释放上一个连接等）等 1.5s 重试一次
+    sess = None
+    connected_host = None
+    last_err = None
+    need_pair = False
+    for h in hosts:
         if args.pair:
-            probe_guid = guid_hex if not selected.get("guid") else guid_hex
-            print(f"[配对] 0x952B -> 0x935A(0x2001) ...（相机屏幕此时显示 PIN / 「配对完成」）", flush=True)
-            sess.pair(guid_hex)
-            save_guid(guid_hex, selected["host"], sess.camera_name)
-            time.sleep(0.5)
-        sess.connect(guid_hex)
-        connected = True
-    except InitRejected as e:
-        print(f"\n[连接] 失败：{e}", flush=True)
-        print("       解决：相机进入「网络菜单 → 连接到计算机」配对界面（屏幕显示相机名/PIN 的页面）后重跑并加 --pair；", flush=True)
-        print("       或者让相机停在「连接到计算机」已配对/已连接状态。", flush=True)
-        return 3
-    except Exception as e:
-        print(f"\n[连接] 失败：{type(e).__name__}: {e}", flush=True)
-        print("       检查相机是否仍停留在「连接到计算机」界面（该界面退出后 15740 会关闭）。", flush=True)
+            print(f"[配对] {h}:{args.port} 0x952B -> 0x935A(0x2001) ...（相机屏幕此时显示 PIN / 「配对完成」）", flush=True)
+            try:
+                ps = NikonSession(h, args.port, verbose=not args.quiet)
+                ps.pair(guid_hex)
+                save_guid(guid_hex, h, ps.camera_name)
+                print("[配对] 若相机屏幕显示「配对完成」并等待确认，请按一下 OK；2 秒后继续连接…", flush=True)
+                time.sleep(2.0)
+            except InitRejected as e:
+                print(f"[配对] 失败：{e}", flush=True)
+                last_err, need_pair = e, True
+                continue
+            except Exception as e:
+                print(f"[配对] 失败：{type(e).__name__}: {e}", flush=True)
+                last_err = e
+                continue
+        for attempt in (1, 2):
+            s = NikonSession(h, args.port, verbose=not args.quiet)
+            try:
+                s.connect(guid_hex)
+                sess, connected_host = s, h
+                break
+            except InitRejected as e:
+                last_err, need_pair = e, True
+                s._teardown()
+                break
+            except Exception as e:
+                last_err = e
+                s._teardown()
+                print(f"[连接] {h}:{args.port} 第 {attempt} 次失败：{type(e).__name__}: {e}", flush=True)
+                if attempt == 1:
+                    time.sleep(1.5)  # 等相机释放上一个连接后再试
+        if sess:
+            break
+
+    if sess is None:
+        if need_pair:
+            print(f"\n[连接] 失败：{last_err}", flush=True)
+            print("       相机未记住本机 GUID 或正停在「配对向导」页面：请在相机「网络菜单 → 连接到计算机」"
+                  "显示相机名/PIN 的界面下，加 --pair 重新运行（会走 0x952B → 0x935A 完成配对）。", flush=True)
+        else:
+            print(f"\n[连接] 失败：{type(last_err).__name__ if last_err else ''}: {last_err}", flush=True)
+            print("       请检查：\n"
+                  "       1) 相机是否仍停留在「连接到计算机」界面（退出/休眠后 15740 立即关闭）；\n"
+                  "       2) 是否有别的客户端（桌面 App / 另一个 python 脚本）正连着相机 —— 相机同一时间只接受一个客户端；\n"
+                  "       3) 若相机界面显示「连接失败」并退出：重新进入 网络菜单 → 连接到计算机，等界面停稳后再运行本脚本。", flush=True)
         return 3
 
-    print(f"[连接] 成功 camera={sess.camera_name} conn={sess.conn_id} host={selected['host']}:{selected['port']}", flush=True)
+    print(f"[连接] 成功 camera={sess.camera_name} conn={sess.conn_id} host={connected_host}:{args.port}", flush=True)
     # 首次连接保存 GUID 与相机 IP（供下次直接用）
     if not load_guid(None)[0]:
-        save_guid(guid_hex, selected["host"], sess.camera_name)
+        save_guid(guid_hex, connected_host, sess.camera_name)
 
     ok = 0
     try:
