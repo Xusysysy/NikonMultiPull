@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -132,7 +133,7 @@ class PtpIpSession(
             runCatching { s.close() }
             throw PtpException(
                 if (e is java.net.SocketTimeoutException) PtpErrorCode.CONNECT_TIMEOUT else PtpErrorCode.CONNECT_FAILED,
-                "连接 $host:$port 失败: ${e.message}", e,
+                "连接 $host:$port 失败: ${e.message ?: e.javaClass.simpleName}", e,
             )
         }
         enableKeepAlive(s)
@@ -243,7 +244,7 @@ class PtpIpSession(
     }
 
     /** 用已配对 GUID 建立会话（READY） */
-    suspend fun connect(guidHex: String): String {
+    suspend fun connect(guidHex: String): String = withContext(ioDispatcher) {
         try {
             closed.set(false)
             openChannels(guidHex, friendlyName)
@@ -252,16 +253,16 @@ class PtpIpSession(
             if (r.responseCode != Ptp.OK) throw PtpException(PtpErrorCode.SESSION_OPEN_FAILED, "OpenSession 失败 0x${r.responseCode.toString(16)}")
             setState(SessionState.READY)
             log("会话就绪 camera=$cameraName conn=$connectionNumber")
-            return guidHex
+            guidHex
         } catch (e: Exception) {
             destroy()
             setState(SessionState.DISCONNECTED)
-            throw if (e is PtpException) e else PtpException(PtpErrorCode.UNKNOWN, e.message ?: "连接失败", e)
+            throw if (e is PtpException) e else PtpException(PtpErrorCode.UNKNOWN, e.message ?: e.javaClass.simpleName, e)
         }
     }
 
     /** 首次配对（相机需处于「连接到计算机」配对界面），返回相机记住的 GUID */
-    suspend fun pair(guidHex: String): String {
+    suspend fun pair(guidHex: String): String = withContext(ioDispatcher) {
         try {
             closed.set(false)
             setState(SessionState.PAIRING)
@@ -275,12 +276,12 @@ class PtpIpSession(
             runCatching { op(Ptp.CloseSession, emptyList(), timeoutMs = 2000) }
             destroy()
             setState(SessionState.DISCONNECTED)
-            return guidHex
+            guidHex
         } catch (e: Exception) {
             destroy()
             setState(SessionState.DISCONNECTED)
             if (e is PtpException) throw e
-            throw PtpException(PtpErrorCode.PAIRING_FAILED, e.message ?: "配对失败", e)
+            throw PtpException(PtpErrorCode.PAIRING_FAILED, e.message ?: e.javaClass.simpleName, e)
         }
     }
 

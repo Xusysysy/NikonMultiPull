@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "nikonmultipull-desktop",
   "version": "0.1.0",
   "description": "NikonMultiPull 桌面端：多台尼康相机 PTP/IP 无线自动拉取的 Electron 原理验证应用",

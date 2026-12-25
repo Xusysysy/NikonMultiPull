@@ -64,7 +64,7 @@ fun CameraListScreen(
         }
         if (discovered.isNotEmpty()) {
             item { Text("发现的相机（${discovered.size}）", style = MaterialTheme.typography.labelLarge) }
-            items(discovered, key = { it.key }) { d ->
+            items(discovered, key = { "disc:" + it.key }) { d ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(d.name.ifBlank { d.host }, fontWeight = FontWeight.Medium)
@@ -78,14 +78,14 @@ fun CameraListScreen(
         if (statuses.isEmpty()) {
             item { Text("还没有相机：相机进入「网络菜单 → 连接到计算机」后点「扫描相机」，或点「添加 IP」。", style = MaterialTheme.typography.bodyMedium) }
         }
-        items(statuses, key = { it.profile.id }) { st ->
+        items(statuses, key = { "cam:" + it.profile.id }) { st ->
             CameraCard(st = st, onPair = { pairTarget = st.profile.id }, onRemove = { onRemove(st.profile.id) })
         }
         item { Text("照片（${records.size}）", style = MaterialTheme.typography.titleMedium) }
         if (photos.isEmpty()) {
             item { Text("还没有照片：相机连接后，用相机快门拍照（需开启「自动发送」），照片会自动保存。", style = MaterialTheme.typography.bodyMedium) }
         }
-        items(photos, key = { it.dedupeKey }) { r -> PhotoRow(r) }
+        items(photos, key = { "photo:" + it.dedupeKey }) { r -> PhotoRow(r) }
     }
 
     if (showManual) {

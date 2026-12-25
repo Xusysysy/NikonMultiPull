@@ -16,11 +16,13 @@ import dev.nikonmultipull.storage.Naming
 import dev.nikonmultipull.storage.StorageFailedException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -134,7 +136,7 @@ class CameraActor(
         val s = settingsProvider()
         val sess = sessionFactory(profile.host, profile.port, s.cameraPort)
         try {
-            sess.pair(newGuid)
+            withContext(Dispatchers.IO) { sess.pair(newGuid) } // 网络 I/O 不放在调用方线程（Android 主线程禁止阻塞网络）
             val camName = sess.cameraName.ifBlank { profile.displayName }
             guidHex = newGuid
             profile = profile.copy(
@@ -166,7 +168,7 @@ class CameraActor(
             val sess = sessionFactory(profile.host, profile.port, s.cameraPort)
             var connected = false
             try {
-                sess.connect(guid)
+                withContext(Dispatchers.IO) { sess.connect(guid) }
                 if (stopped) { runCatching { sess.close() }; return }
                 connected = true
                 session = sess
