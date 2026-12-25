@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import select
 import socket
 import struct
 import sys
@@ -191,14 +192,22 @@ def parse_event_list(d: bytes):
 
 # ---------- 帧连接 ----------
 class Conn:
-    """带缓冲的帧读取器：支持超时与粘包/半包"""
+    """带缓冲的帧读取器：支持超时与粘包/半包
+
+    用 select 等待可读（而不是 socket.settimeout）：这样相机掉电（连接半开、无 FIN）时
+    TCP keepalive 失败能被 select/getsockopt(SO_ERROR) 及时暴露成 ConnectionError，
+    而不是和"我们自己设的读取超时"混在一起被当成 TimeoutError。
+    """
 
     def __init__(self, sock: socket.socket):
         self.sock = sock
         self.buf = bytearray()
 
     def send(self, data: bytes):
-        self.sock.sendall(data)
+        try:
+            self.sock.sendall(data)
+        except OSError as e:
+            raise ConnectionError(f"发送失败: {e}") from e
 
     def read_frame(self, timeout: float):
         deadline = time.monotonic() + timeout
@@ -215,17 +224,50 @@ class Conn:
             remain = deadline - time.monotonic()
             if remain <= 0:
                 raise TimeoutError("read_frame 超时")
-            self.sock.settimeout(remain)
+            try:
+                r, _, _ = select.select([self.sock], [], [], min(remain, 0.5))
+            except (OSError, ValueError) as e:
+                raise ConnectionError(f"select 失败: {e}") from e
+            if not r:
+                # 没数据：检查 socket 是否已出错（keepalive 超时 / 对端复位）
+                try:
+                    err = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                except OSError as e:
+                    raise ConnectionError(f"socket 已失效: {e}") from e
+                if err:
+                    raise ConnectionError(f"socket 错误 {err}: {os.strerror(err)}")
+                continue
             try:
                 chunk = self.sock.recv(65536)
-            except socket.timeout:
-                raise TimeoutError("read_frame 超时")
+            except (ConnectionError, OSError) as e:
+                raise ConnectionError(f"recv 失败: {e}") from e
             if not chunk:
                 raise ConnectionError("对端关闭连接")
             self.buf += chunk
 
 
 # ---------- 会话 ----------
+def enable_keepalive(s: socket.socket, idle_ms: int = 4000, interval_ms: int = 1000, count: int = 5) -> None:
+    """开启 TCP keepalive：相机掉电/断网时（无 FIN，连接半开）能在 ~10s 内发现并重连，
+    而不是像以前一样永远卡在旧连接上（等待 0x9010 的 recv 阻塞 24 小时）。"""
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+    if sys.platform == "win32" and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        try:
+            s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, interval_ms))  # (开关, 空闲毫秒, 间隔毫秒)
+            return
+        except OSError:
+            pass
+    for name, val in (("TCP_KEEPIDLE", max(1, idle_ms // 1000)), ("TCP_KEEPINTVL", max(1, interval_ms // 1000)), ("TCP_KEEPCNT", count)):
+        if hasattr(socket, name):
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), val)
+            except OSError:
+                pass
+
+
 class InitRejected(Exception):
     pass
 
@@ -266,10 +308,12 @@ class NikonSession:
     # ---- 内部 ----
     def _tcp(self, timeout: float = 5.0) -> socket.socket:
         s = socket.create_connection((self.host, self.port), timeout=timeout)
+        s.settimeout(None)  # 之后统一用 select 等待；避免 socket 超时和 keepalive 错误混在一起
         try:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
+        enable_keepalive(s)
         return s
 
     def _open_channels(self, guid_hex: str):
@@ -833,26 +877,32 @@ def main():
                     pass
                 if args.first and ok_total > 0:
                     break
-                print("[重连] 用已保存 GUID 重新连接并续传（未完成的 .part 从断点继续）…", flush=True)
+                print("[重连] 相机可能休眠/关机或退出了界面：持续用已保存 GUID 重连（相机重新进入「连接到计算机」后会自动接上并续传；Ctrl+C 退出）…", flush=True)
                 sess2 = None
-                for attempt in range(1, 7):
-                    time.sleep(1.5)
+                attempt = 0
+                last_beat = time.monotonic()
+                while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    time.sleep(2.0)
+                    attempt += 1
                     s2 = NikonSession(connected_host, args.port, verbose=not args.quiet)
                     try:
                         s2.connect(guid_hex)
                         sess2 = s2
                         break
                     except InitRejected as e2:
-                        print(f"[重连] 相机拒绝（InitFail）：{e2}", flush=True)
                         s2._teardown()
-                        break
+                        if attempt == 1 or time.monotonic() - last_beat > 15:
+                            print(f"[重连] 相机拒绝 InitCommand（InitFail：可能未停在「连接到计算机」界面）；继续等待…", flush=True)
+                            last_beat = time.monotonic()
                     except Exception as e2:
                         s2._teardown()
-                        print(f"[重连] 第 {attempt} 次失败：{type(e2).__name__}: {e2}", flush=True)
+                        if time.monotonic() - last_beat > 15:
+                            print(f"[重连] 等待相机上线…（第 {attempt} 次尝试：{type(e2).__name__}: {e2}）", flush=True)
+                            last_beat = time.monotonic()
                 if sess2 is None:
-                    print("\n[结果] 会话已断开且重连失败：相机多半已显示「连接失败」并退出界面。\n"
-                          "       处理：在相机上重新进入 网络菜单 → 连接到计算机（GUID 已保存，不要加 --pair），\n"
-                          "       然后重新运行本脚本；未传完的文件仍在相机自动发送队列里，本地 .part 会从断点续传。", flush=True)
+                    print("\n[结果] 到达结束时间，重连停止。", flush=True)
                     print(f"\n[结果] 本次已接收 {ok_total} 个文件；输出目录：{out_dir}", flush=True)
                     return 0 if ok_total > 0 else 3
                 sess = sess2
