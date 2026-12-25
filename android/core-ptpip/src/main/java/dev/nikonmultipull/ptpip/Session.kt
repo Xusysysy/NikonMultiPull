@@ -20,6 +20,7 @@ import java.io.BufferedOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketOption
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class SessionState { DISCONNECTED, CONNECTING, INIT, PAIRING, OPENING_SESSION, READY }
@@ -134,7 +135,25 @@ class PtpIpSession(
                 "连接 $host:$port 失败: ${e.message}", e,
             )
         }
+        enableKeepAlive(s)
         return s
+    }
+
+    /**
+     * TCP keepalive：相机掉电/休眠（无 FIN 的半开连接）时约 10s 内发现并触发重连。
+     * 默认 keepalive 空闲 2 小时，所以尽量用 jdk.net.ExtendedSocketOptions 把空闲时间缩到 4s
+     * （Android 13+ / 桌面 JVM 支持；不支持的平台忽略，仍保留 SO_KEEPALIVE）。
+     */
+    private fun enableKeepAlive(s: Socket) {
+        runCatching { s.keepAlive = true }
+        runCatching {
+            val opts = Class.forName("jdk.net.ExtendedSocketOptions")
+            @Suppress("UNCHECKED_CAST")
+            fun opt(name: String): SocketOption<Int> = opts.getField(name).get(null) as SocketOption<Int>
+            s.setOption(opt("TCP_KEEPIDLE"), 4)
+            s.setOption(opt("TCP_KEEPINTVL"), 1)
+            s.setOption(opt("TCP_KEEPCNT"), 5)
+        }
     }
 
     /** 建立命令通道 + 事件通道（并启动事件读循环与 Probe 保活） */
@@ -328,14 +347,14 @@ class PtpIpSession(
     }
 
     // ---------- 高层操作 ----------
-    /** GetObjectInfo：仅对已解锁（0x9010 交出）的对象有效；失败/未就绪返回 null */
+    /** GetObjectInfo：仅对已解锁（0x9010 交出）的对象有效；失败/未就绪返回 null（连接断开/命令超时抛出→上层重连） */
     suspend fun getObjectInfo(handle: Int): ObjectInfo? {
         return try {
             val r = op(Ptp.GetObjectInfo, listOf(handle))
             if (r.responseCode != Ptp.OK || r.data.size < 54) null
             else parseObjectInfo(r.data).let { if (it.size <= 0) null else it }
         } catch (e: PtpException) {
-            if (e.code == PtpErrorCode.SESSION_DISCONNECTED) throw e
+            if (e.code == PtpErrorCode.SESSION_DISCONNECTED || e.code == PtpErrorCode.OPERATION_TIMEOUT) throw e
             null
         }
     }

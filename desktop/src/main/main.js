@@ -69,29 +69,26 @@ function registerIpc() {
   });
 
   ipcMain.handle('camera:scan', async () => {
-    const found = [];
-    // 1) mDNS
-    try { found.push(...(await discovery.mdnsQuery({ timeoutMs: 2500 }))); } catch { /* ignore */ }
-    // 2) 本机网段 15740 探活（整段 /24 并发，跳过虚拟网卡；相机可能在任何地址，如 10.234.123.133）
+    // 本机各网卡所在 /24 整段并发 TCP 15740 探活（不发 PTP/IP 握手，避免干扰相机连接状态；
+    // 相机在「连接到计算机」界面不广播 mDNS，所以不做 mDNS）
     const subnets = discovery.localSubnets();
     const tests = [];
     for (const s of subnets) {
       const base = s.address.split('.').slice(0, 3).join('.');
       for (let i = 1; i <= 254; i++) tests.push(`${base}.${i}`);
     }
-    const probes = await discovery.probeHosts(tests, manager.settings.cameraPort, 250, 96);
-    for (const p of probes) if (p.online) found.push({ host: p.host, port: p.port, name: p.host, serial: null, model: null, source: 'tcp-scan' });
-    // 去重
-    const uniq = new Map();
-    for (const f of found) {
-      if (!f.host) continue;
-      uniq.set(`${f.host}:${f.port}`, { ...f, source: f.source || 'mdns' });
+    let probes = await discovery.probeHosts(tests, manager.settings.cameraPort, 1000, 48);
+    let online = probes.filter((p) => p.online).map((p) => p.host);
+    if (!online.length) {
+      // 补扫一轮：更长超时 + 更低并发（Wi-Fi 冷启动/省电时首包 RTT 可能 200ms+）
+      probes = await discovery.probeHosts(tests, manager.settings.cameraPort, 1600, 24);
+      online = probes.filter((p) => p.online).map((p) => p.host);
     }
-    const list = [...uniq.values()].map((f) => {
-      const existing = [...manager.cameras.values()].find((a) => a.profile.host === f.host && a.profile.port === f.port);
-      return { ...f, known: !!existing, paired: existing ? existing.profile.paired : false };
+    const list = online.map((h) => {
+      const existing = [...manager.cameras.values()].find((a) => a.profile.host === h && a.profile.port === manager.settings.cameraPort);
+      return { host: h, port: manager.settings.cameraPort, name: h, known: !!existing, paired: existing ? existing.profile.paired : false };
     });
-    manager.log('info', `扫描完成：${list.length} 个候选${list.length ? '' : '（可切换仿真模式或手动添加 IP）'}`);
+    manager.log('info', `扫描完成：发现 ${list.length} 个开放 ${manager.settings.cameraPort} 端口的地址`);
     return list;
   });
 
@@ -107,18 +104,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('camera:setAutoPull', (_e, { cameraId, enabled }) => {
-    const actor = manager.cameras.get(cameraId);
-    if (!actor) return false;
-    actor.profile.autoPull = !!enabled;
-    manager.save();
-    broadcast();
-    return true;
-  });
-
   ipcMain.handle('camera:remove', (_e, { cameraId }) => { manager.removeCamera(cameraId); return true; });
-
-  ipcMain.handle('record:retry', (_e, { dedupeKey }) => manager.retryRecord(dedupeKey));
 
   ipcMain.handle('settings:update', (_e, patch) => { manager.updateSettings(patch || {}); return manager.settings; });
 

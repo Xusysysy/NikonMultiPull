@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 /**
  * 真机端到端验证（桌面端 CameraManager 全流程）：
  * 用已配对 GUID 连接相机 → 等待 ObjectAdded → 0x9010 取队列 → 0x1008 GetObjectInfo →
@@ -40,7 +40,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await sleep(300);
     const actors = [...manager.cameras.values()];
     doneRecs = [...manager.records.values()].filter((r) => r.status === 'DONE');
-    const busy = actors.some((a) => a.pendingHints > 0 || a.retryHandles.length > 0 || a.workerRunning || a.state === 'DOWNLOADING' || a.state === 'CONNECTING');
+    const busy = actors.some((a) => a.queueLength > 0 || a.state === 'DOWNLOADING' || a.state === 'CONNECTING');
     if (doneRecs.length !== lastCount) { lastCount = doneRecs.length; lastChange = Date.now(); }
     if (doneRecs.length >= MIN_DONE && !busy && Date.now() - lastChange > 2500) break;
   }
@@ -61,3 +61,4 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await manager.stop();
   setTimeout(() => process.exit(0), 300);
 })().catch((e) => { console.error('[real] ERR', e.stack || e); process.exit(1); });
+

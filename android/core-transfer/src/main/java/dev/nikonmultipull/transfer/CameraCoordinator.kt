@@ -7,12 +7,11 @@ import dev.nikonmultipull.ptpip.PtpIpSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 多相机编排器：每台相机一个 CameraActor（独立协程），全局 Semaphore 限制并发下载。
- * 任何一台相机断开不影响其他相机；相机重新上线后由 Actor 自动重连 + 对账补拉。
+ * 多相机编排器：每台相机一个 CameraActor（独立协程/连接/队列/重连），互不影响。
+ * 任何一台相机断开或出错不影响其他相机；相机重新上线后由该 Actor 自动重连并继续拉取。
  */
 class CameraCoordinator(
     private val scope: CoroutineScope,
@@ -24,8 +23,6 @@ class CameraCoordinator(
     private val log: (String, String) -> Unit = { _, _ -> },
 ) {
     private val actors = ConcurrentHashMap<String, CameraActor>()
-    private var semaphore = Semaphore(4)
-    @Volatile private var concurrency = 4
     private val _statuses = MutableStateFlow<Map<String, CameraStatus>>(emptyMap())
     val statuses: StateFlow<Map<String, CameraStatus>> = _statuses
     private val _logs = MutableStateFlow<List<LogEntry>>(emptyList())
@@ -39,13 +36,8 @@ class CameraCoordinator(
         log@ run { this@CameraCoordinator.log(level, msg) }
     }
 
-    /** 应用设置：并发数变化时重建 Semaphore（旧的在途下载自然结束） */
-    fun applySettings(s: AppSettings) {
-        if (s.downloadConcurrency != concurrency) {
-            concurrency = s.downloadConcurrency
-            semaphore = Semaphore(concurrency)
-        }
-    }
+    /** 兼容旧调用（并发/轮询配置已不需要：每台相机独立串行拉取） */
+    fun applySettings(@Suppress("UNUSED_PARAMETER") s: AppSettings) {}
 
     /** 从持久化的相机列表恢复（App 重启后调用）：已配对相机自动重连 */
     fun restore(profiles: List<CameraProfile>) {
@@ -69,7 +61,7 @@ class CameraCoordinator(
         onProfilesChanged(profile)
     }
 
-    /** 手动添加 IP：先探活（TCP），再加入 */
+    /** 手动添加 IP */
     fun addManual(host: String, port: Int, name: String? = null): CameraProfile {
         val profile = CameraProfile(
             id = "manual-$host:$port", displayName = name?.ifBlank { host } ?: host, host = host, port = port,
@@ -79,7 +71,7 @@ class CameraCoordinator(
         return profile
     }
 
-    /** 配对（相机需停留在「连接到计算机」配对界面）：0x952B→0x935A，成功后持久化 GUID 并连接 */
+    /** 配对（相机需停留在「连接到计算机」配对界面）：0x952B→0x935A，成功后持久化 GUID 并进入连接循环 */
     suspend fun pair(cameraId: String): String {
         val actor = actors[cameraId] ?: throw IllegalStateException("相机不存在: $cameraId")
         val guid = actor.pair()
@@ -88,24 +80,9 @@ class CameraCoordinator(
         return guid
     }
 
-    fun setAutoPull(cameraId: String, enabled: Boolean) {
-        val actor = actors[cameraId] ?: return
-        val p = actor.profile.copy(autoPull = enabled)
-        onProfilesChanged(p)
-    }
-
     fun remove(cameraId: String) {
         actors.remove(cameraId)?.stop()
         _statuses.value = _statuses.value - cameraId
-    }
-
-    /** 手动重试一条失败/暂停记录 */
-    suspend fun retryRecord(dedupeKey: String): Boolean {
-        val rec = repository.find(dedupeKey) ?: return false
-        repository.requeue(dedupeKey)
-        val actor = actors[rec.cameraId] ?: return false
-        actor.retryHandle(rec.objectHandle)
-        return true
     }
 
     /** 供 UI/服务追加一条日志 */
@@ -122,7 +99,6 @@ class CameraCoordinator(
         settingsProvider = settingsProvider,
         repository = repository,
         storage = storage,
-        globalSemaphore = semaphore,
         sessionFactory = sessionFactory,
         notifier = { publish(it) },
         log = { level, msg -> log(level, profile.id, msg) },

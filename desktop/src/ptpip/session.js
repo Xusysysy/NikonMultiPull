@@ -118,7 +118,12 @@ class PtpIpSession {
       s.setNoDelay(true);
       s.on('error', () => { /* 错误由 close 流程处理，避免未监听崩溃 */ });
       const timer = setTimeout(() => { s.destroy(); reject(new PtpError(`连接 ${this.host}:${this.port} 超时`, 'CONNECT_TIMEOUT')); }, 5000);
-      s.once('connect', () => { clearTimeout(timer); resolve(s); });
+      s.once('connect', () => {
+        clearTimeout(timer);
+        // TCP keepalive：相机掉电/休眠（无 FIN 的半开连接）约 10s 内发现，触发 close → 自动重连
+        try { s.setKeepAlive(true, 4000); } catch { /* ignore */ }
+        resolve(s);
+      });
       s.once('close', () => { clearTimeout(timer); reject(new PtpError('连接被关闭', 'CONNECT_FAILED')); });
     });
   }
@@ -328,7 +333,8 @@ class PtpIpSession {
       if (!info.size) return null;
       return info;
     } catch (e) {
-      if (e.code === 'SESSION_DISCONNECTED') throw e;
+      // 连接断开 / 命令超时：会话已不可继续（不能在同一会话继续发命令），交给上层重连
+      if (e.code === 'SESSION_DISCONNECTED' || e.code === 'OPERATION_TIMEOUT') throw e;
       return null;
     }
   }

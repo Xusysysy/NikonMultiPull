@@ -31,8 +31,9 @@ class FakePtpCamera(
 ) {
     data class FakeObject(val handle: Int, val filename: String, val data: ByteArray, val readyAt: Long, @Volatile var unlocked: Boolean = false)
 
-    private val server = ServerSocket(0)
-    val port: Int get() = server.localPort
+    private var server: ServerSocket = ServerSocket(0)
+    private var boundPort: Int = server.localPort
+    val port: Int get() = boundPort
     private val objects = ConcurrentHashMap<Int, FakeObject>()
     private val nextHandle = AtomicInteger(1)
     val pairedGuids: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -78,12 +79,23 @@ class FakePtpCamera(
 
     fun stop() {
         running = false
+        boundPort = server.localPort
         runCatching { server.close() }
         clientSockets.forEach { runCatching { it.close() } }
         clientSockets.clear()
         eventSockets.clear()
         nextTransferWaiters.forEach { it.countDown() }
         nextTransferWaiters.clear()
+    }
+
+    /** 模拟关机后再开机：同端口重新监听（配对 GUID 等保留，客户端可用已保存 GUID 重连） */
+    fun restart(): FakePtpCamera {
+        stop()
+        server = ServerSocket()
+        server.reuseAddress = true
+        server.bind(java.net.InetSocketAddress(boundPort))
+        running = true
+        return start()
     }
 
     /** 模拟断线：杀掉现有连接（相机仍在线，客户端可重连）；未下完的队首对象放回队列（测试续传） */

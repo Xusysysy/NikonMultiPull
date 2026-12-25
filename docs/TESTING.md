@@ -146,3 +146,34 @@ ode test/e2e-electron.js 连续 2 次 | 2/2 通过（E2E_PASS） |
 1. worker 唤醒丢失：worker 退出瞬间到达的新 ObjectAdded/重试提示可能不再触发 worker（桌面端与 Android 端的 kickWorker 均加了"退出后再检查一次"逻辑）。
 2. 仿真相机 profile 跨进程残留：上次运行的 ake-* 相机（旧 GUID/端口）被持久化并在重启后自动重连，导致新仿真相机出现双连接、下载被打断。现在 ake-* 不再从状态文件加载，ake:start 也会先清掉旧仿真相机。
 
+
+## 11. 同步到 App：桌面端 + Android 统一为 tools/nikon_pull.py 的已验证模型（2026-12-25）
+
+真机验证过的 Python 脚本模型已完整同步到两端应用（Electron 桌面端 + Android Compose App），并同步简化了两端 UI：
+
+**协议/传输层（两端一致）**
+- 连接就绪后**一直挂起  x9010 NEXT_TRANSFER(0x2001)**（与官方 WTU 一致）：相机有文件入队就返回记录 →  x1008 GetObjectInfo（未就绪退避重试）→  x101B 分块（1 MiB）→ .part 断点续传 → 原子重命名；不再依赖 ObjectAdded 事件，因此“正在上传 00:00'00”/事件丢失/重连期间入队的照片都能直接取到。
+-  x101B 单块超时 120s；读取超时/连接被复位 → 不再在同一会话继续发命令（否则相机会复位连接）→ 关闭旧会话 → 用已保存 GUID 退避重连（桌面端无限重试；Android 1/2/5/10s 无限重试）→ 相机重新入队 → 按 .part 偏移续传。
+- TCP keepalive（空闲约 4s）发现相机掉电/休眠的半开连接：桌面端 socket.setKeepAlive；Android SO_KEEPALIVE +（API 33+）ExtendedSocketOptions.TCP_KEEPIDLE/INTVL/CNT。
+- 配对仍为  x952B → 0x935A(0x2001)；配对成功后自动进入连接循环（相机屏幕按 OK 后自动连上）。
+- 去重键 cameraId|handle|filename|size；重名文件 _1/_2 不覆盖；同名对象重复下发不会重复下载。
+
+**UI（越简单越好）**
+- 桌面端：去掉页签/筛选/设置表单/导出日志；单页 = 顶栏（摘要 + 扫描相机 / 手动添加 IP / 仿真相机 / 仿真拍摄 / 停止仿真）+ 相机卡片（状态、配对、移除）+ 照片表（文件/相机/大小/状态/时间）+ 保存目录选择/打开 + 折叠日志。
+- Android：底部页签 3 → 2（相机 / 设置）；相机页 = 扫描/添加 IP + 发现列表 + 相机卡片（配对/移除）+ 照片记录；设置页 = 保存目录 + 导出日志 + 日志列表。去掉自动拉取开关（恒开）、重试按钮、并发/轮询等表单。
+
+**多机逻辑检查（两端均有自动化测试）**
+| 场景 | 桌面（manager.test.js） | Android（TransferIntegrationTest） |
+|---|---|---|
+| 3 台相机同时在线，各自新照片并发自动下载（不推 ObjectAdded） | 通过 | 通过 |
+| 一台相机掉线/关机：其它相机继续正常收图 | 通过 | 通过 |
+| 掉线相机同端口“重新开机”：自动重连并继续收图 | 通过 | 通过（FakePtpCamera.restart） |
+| 下载中途连接被复位：自动重连 + 相机重入队 + .part 续传完成 | 通过 | 通过 |
+| 同名文件 _1 不覆盖 / 同一队列项重复下发去重 | 通过 | —（桌面覆盖） |
+
+**本轮测试计数**
+- 桌面：
+pm test 32/32 通过（unit 15 + integration 12 + manager 5）；Electron E2E（3 仿真相机配对 → 6 张 JPG 落盘）通过。
+- Android：37/37 通过（ptpip 12+12、storage 9、transfer 4）；:app:assembleDebug 成功，APK 更新为 ndroid/dist/NikonMultiPull-debug.apk。
+
+**已知限制**：Android 12 及以下无法通过公开 API 缩短 keepalive 空闲时间（仍为系统默认 2 小时），相机掉电时依赖系统 TCP 栈的最终超时/或用户重启 App 触发重连；Android 13+ 为 4s keepalive。

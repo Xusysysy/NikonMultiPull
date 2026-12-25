@@ -1,269 +1,162 @@
 'use strict';
-/* NikonMultiPull 渲染进程（原生 JS，无框架） */
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+/* 渲染层：单页最简 UI（相机列表 + 照片列表 + 日志）。所有数据来自 window.nmp.getState()/onState。 */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-let S = { cameras: [], records: [], settings: {}, logs: [], saveDir: '' };
-let discovered = [];
-let recordFilter = 'ALL';
-let lastKey = '';
-const progressMap = new Map(); // dedupeKey -> {written,total}
-let pinTarget = null;
+const STATE_LABEL = {
+  UNPAIRED: '未配对', CONNECTING: '连接中…', PAIRING: '配对中…', ONLINE: '已连接',
+  DOWNLOADING: '下载中…', OFFLINE: '离线·自动重连', ERROR: '出错',
+};
+const RECORD_LABEL = { QUEUED: '排队中', DOWNLOADING: '下载中', PAUSED: '已暂停·自动续传', FAILED: '失败', DONE: '完成' };
 
-const fmtBytes = (n) => {
+function fmtBytes(n) {
   n = Number(n) || 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-};
-const fmtTime = (t) => (t ? new Date(t).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const STATE_LABEL = { ONLINE: '在线', READY: '在线', OFFLINE: '离线', UNPAIRED: '未配对', CONNECTING: '连接中', PAIRING: '配对中', INIT: '初始化', OPENING_SESSION: '打开会话', DOWNLOADING: '下载中', ERROR: '错误' };
-
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+function fmtTime(t) {
+  if (!t) return '';
+  const d = new Date(t);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+let toastTimer = null;
 function toast(msg, ms = 2600) {
   const el = $('#toast');
   el.textContent = msg;
   el.classList.remove('hidden');
-  clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add('hidden'), ms);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
-/* ---------- 标签页 ---------- */
-$$('.tab').forEach((t) => t.addEventListener('click', () => {
-  $$('.tab').forEach((x) => x.classList.toggle('active', x === t));
-  $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${t.dataset.tab}`));
-}));
-
-/* ---------- 渲染 ---------- */
-function render() {
-  renderSummary();
-  renderDiscovered();
-  renderCameras();
-  renderRecords();
-  renderSettings();
-  renderLogs();
-}
-
-function renderSummary() {
-  const online = S.cameras.filter((c) => ['ONLINE', 'READY', 'DOWNLOADING'].includes(c.state)).length;
-  const downloading = S.cameras.filter((c) => c.state === 'DOWNLOADING').length;
-  const done = S.records.filter((r) => r.status === 'DONE').length;
-  $('#summary').textContent = `在线 ${online}/${S.cameras.length} · 下载中 ${downloading} · 已拉取 ${done}`;
-}
-
-function renderDiscovered() {
-  const box = $('#discovered');
-  if (!discovered.length) { box.innerHTML = ''; return; }
-  box.innerHTML = discovered.map((d) => `
-    <div class="disc-chip ${d.known ? 'known' : ''}" data-host="${esc(d.host || d.target || '')}" data-port="${d.port}">
-      <span>${esc(d.name || d.host || d.target)} · ${esc(d.host || d.target)}:${d.port} <small>(${esc(d.source || 'mdns')})</small></span>
-      ${d.known ? `<span class="badge ${d.paired ? 'ONLINE' : 'UNPAIRED'}">${d.paired ? '已添加/已配对' : '已添加/待配对'}</span>` : ''}
-    </div>`).join('');
-  $$('.disc-chip', box).forEach((chip) => chip.addEventListener('click', async () => {
-    if (chip.classList.contains('known')) { toast('该相机已在列表中'); return; }
-    const host = chip.dataset.host; const port = Number(chip.dataset.port) || 15740;
-    if (!host) { toast('未能解析主机名，请手动添加 IP'); return; }
-    const r = await window.nmp.addManual(host, port, chip.querySelector('span')?.textContent?.split(' · ')[0]);
-    if (r.ok) toast(`已添加 ${host}:${port}（${r.online ? '端口可达' : '端口未响应，稍后自动重连'}）`);
-  }));
-}
+let S = { cameras: [], records: [], logs: [], saveDir: '' };
+let pinTarget = null;
 
 function cameraCard(c) {
-  const canPair = !c.paired || c.state === 'UNPAIRED';
-  const last = c.lastPhoto;
+  const online = c.state === 'ONLINE' || c.state === 'DOWNLOADING';
+  const needPair = !c.paired || c.state === 'UNPAIRED' || /InitFail|配对/i.test(c.lastError || '');
   return `
   <div class="card" data-id="${esc(c.id)}">
     <div class="card-head">
-      <div>
-        <div class="card-title">${esc(c.name || c.id)}</div>
-        <div class="card-sub">${esc(c.host || '')}${c.port ? ':' + c.port : ''}${c.serial ? ' · SN ' + esc(c.serial) : ''}</div>
-      </div>
+      <div class="card-title">${esc(c.name || c.id)}</div>
       <span class="badge ${esc(c.state)}">${esc(STATE_LABEL[c.state] || c.state)}</span>
     </div>
-    <div class="card-meta">
-      <div>配对：<b>${c.paired ? '已配对（GUID 已保存）' : '未配对'}</b></div>
-      <div>最后在线：<b>${fmtTime(c.lastOnlineAt)}</b></div>
-      <div>队列长度：<b>${c.queue}</b></div>
-      <div>已拉取：<b>${c.downloaded}</b></div>
-    </div>
-    <div class="card-err">${c.lastError ? '最后错误：' + esc(c.lastError) : ''}</div>
-    <div class="card-last">
-      <div class="thumb">${last ? '🖼️' : '📷'}</div>
-      <div>${last ? `最近下载：<b>${esc(last.finalPath.split('/').pop())}</b><br>${fmtTime(last.at)} · ${fmtBytes(last.size)}` : '尚未下载照片'}</div>
-    </div>
+    <div class="card-sub">${esc(c.host)}:${esc(c.port)}${c.paired ? ' · 已配对' : ' · 未配对'} · 已拉取 ${c.downloaded || 0} 张</div>
+    ${c.lastError ? `<div class="card-err">${esc(c.lastError)}</div>` : ''}
     <div class="card-actions">
-      ${canPair ? `<button class="btn primary" data-act="pair">${c.paired ? '重新配对' : '配对（相机配对界面）'}</button>` : ''}
-      <label><input type="checkbox" data-act="autoPull" ${c.autoPull ? 'checked' : ''}/> 自动拉取</label>
-      ${c.paired && c.state === 'OFFLINE' ? '<button class="btn" data-act="reconnect">立即重连</button>' : ''}
-      <button class="btn danger" data-act="remove">移除</button>
+      ${needPair ? '<button class="btn primary" data-act="pair">配对</button>' : ''}
+      <button class="btn ghost danger" data-act="remove">移除</button>
+      ${online ? '' : '<span class="hint">自动重连中…</span>'}
     </div>
   </div>`;
 }
 
-function renderCameras() {
+function render() {
+  const cams = S.cameras || [];
+  const recs = S.records || [];
+  const online = cams.filter((c) => c.state === 'ONLINE' || c.state === 'DOWNLOADING').length;
+  $('#summary').textContent = `在线 ${online}/${cams.length} · 已拉取 ${recs.filter((r) => r.status === 'DONE').length}`;
+
   const list = $('#cameraList');
-  if (!S.cameras.length) { list.innerHTML = '<div class="empty">还没有相机。点「扫描局域网」发现，或「手动添加 IP」，或点击「仿真：3 台相机」在本机 127.0.0.1 模拟 PTP/IP 多相机。</div>'; return; }
-  list.innerHTML = S.cameras.map(cameraCard).join('');
+  list.innerHTML = cams.length
+    ? cams.map(cameraCard).join('')
+    : '<div class="empty">还没有相机：点「扫描相机」，或「手动添加 IP」，或「仿真相机」在本机模拟多台相机。</div>';
   $$('.card', list).forEach((card) => {
     const id = card.dataset.id;
-    const act = (name) => card.querySelector(`[data-act="${name}"]`);
-    act('pair')?.addEventListener('click', () => openPin(id));
-    act('remove')?.addEventListener('click', async () => { await window.nmp.removeCamera(id); toast('已移除'); });
-    act('reconnect')?.addEventListener('click', async () => { toast('等待自动重连…'); });
-    act('autoPull')?.addEventListener('change', (e) => window.nmp.setAutoPull(id, e.target.checked));
+    card.querySelector('[data-act="pair"]')?.addEventListener('click', () => openPin(id));
+    card.querySelector('[data-act="remove"]')?.addEventListener('click', () => window.nmp.removeCamera(id));
   });
-}
 
-function renderRecords() {
-  const body = $('#recordsBody');
-  let list = [...S.records].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (recordFilter !== 'ALL') list = list.filter((r) => r.status === recordFilter);
-  if (!list.length) { body.innerHTML = '<tr><td colspan="9"><div class="empty">暂无传输记录</div></td></tr>'; return; }
-  body.innerHTML = list.map((r) => {
-    const p = progressMap.get(r.dedupeKey);
-    const written = p ? p.written : (r.status === 'DONE' ? r.size : r.bytes || 0);
-    const total = p ? p.total : r.size || 1;
-    const pct = Math.max(0, Math.min(100, Math.round((written / (total || 1)) * 100)));
-    return `<tr data-key="${esc(r.dedupeKey)}">
-      <td>${esc(r.cameraName || r.cameraId)}</td>
-      <td>${esc(r.originalFilename || r.filename)}</td>
-      <td>${fmtBytes(r.size)}</td>
-      <td><div class="progress"><i style="width:${pct}%"></i></div><small>${pct}% ${fmtBytes(written)}</small></td>
-      <td><span class="badge ${esc(r.status)}">${esc(r.status)}</span></td>
-      <td>${r.attempts || 0}</td>
-      <td title="${esc(r.error || '')}">${esc((r.error || '').slice(0, 60))}</td>
-      <td class="path" title="${esc(r.finalPath || '')}">${esc(r.finalPath || '')}</td>
-      <td>${r.status === 'FAILED' || r.status === 'PAUSED' ? '<button class="btn" data-act="retry">重试</button>' : ''}</td>
-    </tr>`;
-  }).join('');
-  $$('tr[data-key]', body).forEach((tr) => {
-    tr.querySelector('[data-act="retry"]')?.addEventListener('click', async () => {
-      const ok = await window.nmp.retryRecord(tr.dataset.key);
-      toast(ok ? '已重新排队' : '重试失败：相机不存在');
-    });
-  });
-}
+  $('#saveDirText').textContent = S.saveDir || '';
+  const sorted = [...recs].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  $('#photoCount').textContent = sorted.length ? `(${sorted.length})` : '';
+  $('#recordsBody').innerHTML = sorted.length
+    ? sorted.slice(0, 300).map((r) => `<tr title="${esc(r.finalPath || '')}">
+        <td>${esc(r.originalFilename || r.filename)}</td>
+        <td>${esc(r.cameraName || r.cameraId)}</td>
+        <td>${fmtBytes(r.status === 'DONE' ? r.size : (r.bytes || r.size))}</td>
+        <td><span class="rec ${esc(r.status)}">${esc(RECORD_LABEL[r.status] || r.status)}</span></td>
+        <td>${fmtTime(r.finishedAt || r.updatedAt)}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="5"><div class="empty">还没有照片：相机连接后，用相机快门拍照（需开启「自动发送」），照片会自动出现在这里。</div></td></tr>';
 
-function renderSettings() {
-  const s = S.settings || {};
-  const set = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v ?? ''; };
-  if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.settings-grid')) { /* 用户正在编辑设置，跳过回填 */ }
-  set('#setPoll', s.pollIntervalMs); set('#setReconcile', s.reconcileIntervalMs); set('#setConcurrency', s.downloadConcurrency);
-  set('#setPort', s.cameraPort); set('#setNotReadyRetries', s.objectNotReadyRetries); set('#setTimeout', s.transferTimeoutMs);
-  set('#setSaveDir', S.saveDir || s.saveDir || '');
-  $('#settingsDump').textContent = JSON.stringify({ ...s, saveDir: S.saveDir || s.saveDir }, null, 2);
-}
-
-function renderLogs() {
   const view = $('#logView');
-  const atBottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 30;
-  view.innerHTML = S.logs.map((l) => `<div class="log-${esc(l.level)}">${fmtTime(l.at)} [${esc(l.level)}] ${esc(l.msg)}${l.extra ? ' ' + esc(typeof l.extra === 'string' ? l.extra : JSON.stringify(l.extra)) : ''}</div>`).join('');
-  if (atBottom) view.scrollTop = view.scrollHeight;
+  view.textContent = (S.logs || []).map((l) => `${fmtTime(l.at)} [${l.level}] ${l.msg}${l.extra ? ' ' + (typeof l.extra === 'string' ? l.extra : JSON.stringify(l.extra)) : ''}`).join('\n');
 }
 
 /* ---------- 交互 ---------- */
 $('#btnScan').addEventListener('click', async () => {
-  $('#btnScan').disabled = true;
-  $('#btnScan').textContent = '扫描中…';
+  const btn = $('#btnScan');
+  btn.disabled = true; btn.textContent = '扫描中…';
   try {
-    discovered = await window.nmp.scan();
-    renderDiscovered();
-    toast(discovered.length ? `发现 ${discovered.length} 个候选` : '未发现相机：可手动添加 IP 或使用仿真模式');
-  } finally { $('#btnScan').disabled = false; $('#btnScan').textContent = '扫描局域网'; }
+    const found = await window.nmp.scan();
+    const fresh = (found || []).filter((f) => !f.known);
+    for (const f of fresh) await window.nmp.addManual(f.host, f.port, f.host);
+    toast(found.length ? `发现 ${found.length} 个地址，新增 ${fresh.length} 台相机` : '没有发现相机：确认相机已进入「连接到计算机」界面');
+  } catch (e) { toast('扫描失败：' + e.message); }
+  finally { btn.disabled = false; btn.textContent = '扫描相机'; }
 });
 
-$('#btnAdd').addEventListener('click', () => { $('#modalAdd').classList.remove('hidden'); $('#addHost').focus(); });
+$('#btnAdd').addEventListener('click', () => { $('#addHost').value = ''; $('#addPort').value = 15740; $('#modalAdd').classList.remove('hidden'); $('#addHost').focus(); });
 $('#addCancel').addEventListener('click', () => $('#modalAdd').classList.add('hidden'));
 $('#addOk').addEventListener('click', async () => {
   const host = $('#addHost').value.trim();
+  if (!host) return;
   const port = Number($('#addPort').value) || 15740;
-  const name = $('#addName').value.trim();
-  if (!host) { toast('请输入 IP 地址'); return; }
-  const r = await window.nmp.addManual(host, port, name || undefined);
-  if (r.ok) { $('#modalAdd').classList.add('hidden'); $('#addHost').value = ''; $('#addName').value = ''; toast(`已添加 ${host}:${port}（${r.online ? '端口可达' : '未响应'}）`); }
-  else toast(r.error || '添加失败');
+  const r = await window.nmp.addManual(host, port, host);
+  $('#modalAdd').classList.add('hidden');
+  toast(r.ok ? `已添加 ${host}:${port}（${r.online ? '端口可达' : '端口无响应，稍后自动重连'}）` : (r.error || '添加失败'));
 });
 $('#addHost').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#addOk').click(); });
 
 $('#btnSim').addEventListener('click', async () => {
-  $('#btnSim').disabled = true;
-  try {
-    const r = await window.nmp.fakeStart(3, '1234', 1024 * 1024 + 300);
-    toast(`仿真已启动：3 台相机。请逐台点「配对」（仿真相机默认 PIN=1234）`);
-  } catch (e) { toast('仿真启动失败：' + e.message); }
-  finally { $('#btnSim').disabled = false; }
+  try { await window.nmp.fakeStart(3, '1234', 1024 * 1024 + 300); toast('已启动 3 台仿真相机：逐台点「配对」'); }
+  catch (e) { toast('仿真启动失败：' + e.message); }
 });
 $('#btnSimStop').addEventListener('click', async () => { await window.nmp.fakeStop(); toast('仿真已停止'); });
 $('#btnShoot').addEventListener('click', async () => {
   const r = await window.nmp.fakeShoot(1);
-  toast(r.ok ? `已推送 ${r.objects.length} 个新对象（ObjectAdded）` : (r.error || '请先启动仿真'));
+  toast(r.ok ? `已推送 ${r.objects.length} 张仿真相片` : (r.error || '请先启动仿真相机'));
 });
 
-/* 配对对话框（协议：0x952B → 0x935A，PIN 只在相机屏幕显示，不经网络传输） */
 function openPin(cameraId) {
   pinTarget = cameraId;
-  const c = S.cameras.find((x) => x.id === cameraId);
-  $('#pinTitle').textContent = `配对照相机 — ${c ? (c.name || c.id) : cameraId}`;
+  const c = (S.cameras || []).find((x) => x.id === cameraId);
+  $('#pinTitle').textContent = `配对 — ${c ? (c.name || c.id) : cameraId}`;
   $('#pinError').textContent = '';
+  $('#pinOk').disabled = false;
   $('#modalPin').classList.remove('hidden');
 }
 $('#pinCancel').addEventListener('click', () => $('#modalPin').classList.add('hidden'));
-async function submitPin() {
+$('#pinOk').addEventListener('click', async () => {
   if (!pinTarget) return;
   $('#pinOk').disabled = true;
-  $('#pinError').textContent = '正在配对（等待相机确认）…';
+  $('#pinError').textContent = '正在配对（相机屏幕出现「配对完成」后按相机上的 OK）…';
   try {
     const r = await window.nmp.pair(pinTarget);
-    if (r.ok) { $('#modalPin').classList.add('hidden'); toast(`配对成功：${r.name}（GUID 已保存）`); window.nmp.notify('NikonMultiPull', `配对成功：${r.name}`); }
-    else $('#pinError').textContent = (r.error || '配对失败') + '（请确认相机停留在「连接到计算机」配对界面）';
+    if (r.ok) {
+      $('#modalPin').classList.add('hidden');
+      toast(`配对成功：${r.name || ''}，正在连接…`);
+      window.nmp.notify('NikonMultiPull', `配对成功：${r.name || ''}`);
+    } else {
+      $('#pinError').textContent = (r.error || '配对失败') + '（请确认相机停在「连接到计算机」配对界面）';
+    }
   } finally { $('#pinOk').disabled = false; }
-}
-$('#pinOk').addEventListener('click', submitPin);
+});
 
-/* 设置 */
 $('#btnChooseDir').addEventListener('click', async () => { const r = await window.nmp.chooseDir(); if (r.ok) toast('保存目录已更新'); });
 $('#btnOpenDir').addEventListener('click', () => window.nmp.openSaveDir());
-$('#btnSaveSettings').addEventListener('click', async () => {
-  const patch = {
-    pollIntervalMs: Math.max(100, Number($('#setPoll').value) || 500),
-    reconcileIntervalMs: Math.max(2000, Number($('#setReconcile').value) || 30000),
-    downloadConcurrency: Math.max(1, Math.min(16, Number($('#setConcurrency').value) || 4)),
-    cameraPort: Math.max(1, Math.min(65535, Number($('#setPort').value) || 15740)),
-    objectNotReadyRetries: Math.max(0, Number($('#setNotReadyRetries').value) || 0),
-    transferTimeoutMs: Math.max(5000, Number($('#setTimeout').value) || 120000),
-  };
-  const r = await window.nmp.updateSettings(patch);
-  $('#settingsHint').textContent = `已保存 ${fmtTime(Date.now())}`;
-  toast('设置已保存');
-  void r;
-});
-$('#btnExportLogs').addEventListener('click', async () => {
-  const r = await window.nmp.exportLogs();
-  if (r.ok) toast('日志已导出：' + r.file); else toast('已取消');
-});
-$$('.chip[data-f]').forEach((c) => c.addEventListener('click', () => {
-  recordFilter = c.dataset.f;
-  $$('.chip[data-f]').forEach((x) => x.classList.toggle('active', x === c));
-  renderRecords();
-}));
 
-/* 实时消息 */
-window.nmp.onProgress((p) => { progressMap.set(p.dedupeKey, p); });
-window.nmp.onEvent((ev) => { if (ev.eventCode === 0x4002) toast(`相机事件：ObjectAdded handle=${ev.params?.[0]}`, 1200); });
-window.nmp.onLog(() => {});
-window.nmp.onState((snap) => { S = snap; scheduleRender(); });
-
+/* 实时刷新 */
 let raf = null;
-function scheduleRender() {
-  if (raf) return;
-  raf = setTimeout(() => { raf = null; const k = JSON.stringify([S.cameras.map((c) => [c.id, c.state, c.queue, c.downloaded, c.lastError]), S.records.length, S.logs.length]); if (k !== lastKey) lastKey = k; render(); }, 120);
-}
+function schedule() { if (raf) return; raf = setTimeout(async () => { raf = null; try { S = await window.nmp.getState(); } catch { /* ignore */ } render(); }, 150); }
+window.nmp.onState((snap) => { S = snap; schedule(); });
+window.nmp.onLog(() => schedule());
 
-/* 启动 */
 (async () => {
   S = await window.nmp.getState();
   render();
-  setInterval(async () => { try { S = await window.nmp.getState(); render(); } catch { /* ignore */ } }, 800);
-  setInterval(render, 800);
+  setInterval(schedule, 1000);
 })();

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -28,14 +27,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
-import dev.nikonmultipull.featurecameras.CameraListScreen
-import dev.nikonmultipull.featurecameras.TransferRecordsScreen
-import dev.nikonmultipull.featuresettings.SettingsScreen
 import dev.nikonmultipull.data.CameraProfile
-import dev.nikonmultipull.data.TransferRecord
 import dev.nikonmultipull.discovery.DiscoveredCamera
-import dev.nikonmultipull.transfer.CameraCoordinator
-import dev.nikonmultipull.transfer.CameraStatus
+import dev.nikonmultipull.featurecameras.CameraListScreen
+import dev.nikonmultipull.featuresettings.SettingsScreen
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -44,7 +39,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Android 13+ 通知权限（前台服务通知需要）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -54,6 +48,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** 两个页签：相机（含照片记录）/ 设置 */
 @Composable
 private fun AppRoot(app: NmpApp) {
     var tab by remember { mutableStateOf(0) }
@@ -66,7 +61,6 @@ private fun AppRoot(app: NmpApp) {
     var scanning by remember { mutableStateOf(false) }
     var serviceStarted by remember { mutableStateOf(false) }
 
-    // 首次进入启动前台服务
     LaunchedEffect(Unit) {
         if (!serviceStarted) { serviceStarted = true; runCatching { PullService.start(app) } }
     }
@@ -75,17 +69,16 @@ private fun AppRoot(app: NmpApp) {
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Filled.CameraAlt, null) }, label = { Text("相机") })
-                NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.SwapHoriz, null) }, label = { Text("传输") })
-                NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Filled.Settings, null) }, label = { Text("设置") })
+                NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.Settings, null) }, label = { Text("设置") })
             }
         },
     ) { padding ->
-        val modifier = Modifier.padding(padding)
-        when (tab) {
-            0 -> CameraListScreen(
+        if (tab == 0) {
+            CameraListScreen(
                 statuses = statuses.values.sortedBy { it.profile.id },
                 discovered = discovered,
                 scanning = scanning,
+                records = records,
                 onScan = { scanning = true; app.discovery.startScan() },
                 onStopScan = { scanning = false; app.discovery.stopScan() },
                 onAddDiscovered = { d: DiscoveredCamera ->
@@ -112,16 +105,12 @@ private fun AppRoot(app: NmpApp) {
                         }
                     }
                 },
-                onToggleAutoPull = { id, enabled ->
-                    app.coordinator.setAutoPull(id, enabled)
-                },
                 onRemove = { id ->
                     scope.launch { app.coordinator.remove(id); app.profileStore.remove(id) }
                 },
-                onOpenSettings = { tab = 2 },
             )
-            1 -> TransferRecordsScreen(records = records, onRetry = { key -> scope.launch { app.coordinator.retryRecord(key) } })
-            else -> SettingsScreen(
+        } else {
+            SettingsScreen(
                 settings = settings,
                 logs = logs,
                 onSave = { s ->
