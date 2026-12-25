@@ -9,13 +9,16 @@ const fs = require('node:fs');
 const os = require('node:os');
 
 const OUT = path.join(os.tmpdir(), 'nmp-e2e-downloads');
+const USER_DATA = path.join(os.tmpdir(), 'nmp-e2e-userdata');
 fs.rmSync(OUT, { recursive: true, force: true });
+fs.rmSync(USER_DATA, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 
 (async () => {
   const app = await electron.launch({
     executablePath: path.join(__dirname, '..', 'node_modules', 'electron', 'dist', 'electron.exe'),
-    args: [path.join(__dirname, '..')],
+    // 独立 user-data-dir，避免污染真实应用的相机配置/保存目录
+    args: [path.join(__dirname, '..'), `--user-data-dir=${USER_DATA}`],
   });
   const page = await app.firstWindow();
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));

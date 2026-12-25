@@ -165,23 +165,33 @@ function tcpProbe(host, port = 15740, timeoutMs = 800) {
 }
 
 function localSubnets() {
+  // 跳过虚拟网卡（WSL/Hyper-V/VMware/VirtualBox/Docker/Tailscale 等），避免扫描范围被无关子网拖慢
+  const skip = /vethernet|vmware|virtualbox|vbox|wsl|hyper-v|docker|loopback|tailscale|zerotier|^tun|^tap|bluetooth|蓝牙/i;
   const out = [];
-  for (const list of Object.values(os.networkInterfaces())) {
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    if (skip.test(name)) continue;
     for (const i of list || []) {
-      if (i.family === 'IPv4' && !i.internal) out.push(i);
+      if (i.family === 'IPv4' && !i.internal) out.push({ ...i, name });
     }
   }
   return out;
 }
 
-/** 手动 IP / 目标主机探活，返回可用的 {host, port} */
-async function probeHosts(hosts, port = 15740, timeoutMs = 800) {
+/** 并发探活（默认 64 并发），避免逐台串行导致扫描过慢 */
+async function probeHosts(hosts, port = 15740, timeoutMs = 800, concurrency = 64) {
   const list = [...new Set(hosts)];
-  const results = [];
-  for (const h of list) {
-    const ok = await tcpProbe(h, port, timeoutMs);
-    results.push({ host: h, port, online: ok });
-  }
+  const results = new Array(list.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= list.length) return;
+      const h = list[i];
+      const ok = await tcpProbe(h, port, timeoutMs);
+      results[i] = { host: h, port, online: ok };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
   return results;
 }
 

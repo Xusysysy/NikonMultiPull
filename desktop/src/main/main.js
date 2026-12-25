@@ -72,14 +72,14 @@ function registerIpc() {
     const found = [];
     // 1) mDNS
     try { found.push(...(await discovery.mdnsQuery({ timeoutMs: 2500 }))); } catch { /* ignore */ }
-    // 2) 本机网段 15740 探活（仅对 /24 内前 64 个地址做快速探测，避免过慢）
+    // 2) 本机网段 15740 探活（整段 /24 并发，跳过虚拟网卡；相机可能在任何地址，如 10.234.123.133）
     const subnets = discovery.localSubnets();
     const tests = [];
     for (const s of subnets) {
       const base = s.address.split('.').slice(0, 3).join('.');
-      for (let i = 1; i <= 64; i++) tests.push(`${base}.${i}`);
+      for (let i = 1; i <= 254; i++) tests.push(`${base}.${i}`);
     }
-    const probes = await discovery.probeHosts(tests, manager.settings.cameraPort, 250);
+    const probes = await discovery.probeHosts(tests, manager.settings.cameraPort, 250, 96);
     for (const p of probes) if (p.online) found.push({ host: p.host, port: p.port, name: p.host, serial: null, model: null, source: 'tcp-scan' });
     // 去重
     const uniq = new Map();
