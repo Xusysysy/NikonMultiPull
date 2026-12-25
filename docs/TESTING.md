@@ -1,4 +1,4 @@
-# 测试报告（NikonMultiPull）
+﻿# 测试报告（NikonMultiPull）
 
 > 环境：Windows 11 x64，Node 26.1.0，JDK 21（Android Studio JBR），Android SDK platform android-36 / build-tools 36.0.0，Gradle 9.9.4，AGP 9.3.2，Kotlin 2.3.10。**无真实尼康相机**，所有设备相关验证均为 Fake PTP/IP 服务器。
 
@@ -144,4 +144,5 @@ ode test/e2e-electron.js 连续 2 次 | 2/2 通过（E2E_PASS） |
 
 本轮全流程检查中发现并修复的两个稳定性问题（均在 Fake/仿真路径，不影响真机协议）：
 1. worker 唤醒丢失：worker 退出瞬间到达的新 ObjectAdded/重试提示可能不再触发 worker（桌面端与 Android 端的 kickWorker 均加了"退出后再检查一次"逻辑）。
-2. 仿真相机 prof ile 跨进程残留：上次运行的 ake-* 相机（旧 GUID/端口）被持久化并在重启后自动重连，导致新仿真相机出现双连接、下载被打断。现在 ake-* 不再从状态文件加载，ake:start 也会先清掉旧仿真相机。
+2. 仿真相机 profile 跨进程残留：上次运行的 ake-* 相机（旧 GUID/端口）被持久化并在重启后自动重连，导致新仿真相机出现双连接、下载被打断。现在 ake-* 不再从状态文件加载，ake:start 也会先清掉旧仿真相机。
+
