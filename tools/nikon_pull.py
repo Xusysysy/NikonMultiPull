@@ -230,6 +230,11 @@ class InitRejected(Exception):
     pass
 
 
+class SessionBroken(Exception):
+    """会话已不可继续（读取超时 / 连接被复位）；需要断开重连后再续传。"""
+    pass
+
+
 class NikonSession:
     """一台相机的 PTP/IP 会话（小端 + 0x952B/0x935A 配对 + 0x9010/0x101B 队列下载）"""
 
@@ -544,7 +549,8 @@ def unique_final_path(directory: Path, filename: str) -> Path:
         i += 1
 
 
-def download_record(sess: NikonSession, rec: dict, out_dir: Path, chunk: int = 1024 * 1024) -> bool:
+def download_record(sess: NikonSession, rec: dict, out_dir: Path, chunk: int = 1024 * 1024, chunk_timeout: float = 120.0) -> bool:
+    """下载队列项；读取超时/断线等会抛 SessionBroken（调用方重连后从 .part 续传）。"""
     handle = rec["handle"]
     filename = sanitize_name(rec["filename"])
     total = int(rec["size"])
@@ -555,7 +561,9 @@ def download_record(sess: NikonSession, rec: dict, out_dir: Path, chunk: int = 1
         try:
             info = sess.get_object_info(handle)
         except TimeoutError:
-            info = None
+            raise SessionBroken(f"GetObjectInfo 超时（handle=0x{handle:08X}）")
+        except (ConnectionError, OSError) as e:
+            raise SessionBroken(f"GetObjectInfo 连接断开：{e}")
         if info:
             break
         time.sleep(min(0.4 * (2 ** i), 4.0))
@@ -581,13 +589,17 @@ def download_record(sess: NikonSession, rec: dict, out_dir: Path, chunk: int = 1
         while offset < size:
             want = min(chunk, size - offset)
             try:
-                data = sess.get_partial(handle, offset, want, timeout=30.0)
-            except Exception as e:
-                print(f"[下载] 中断于 {offset:,}/{size:,}: {e}（.part 保留，可用 .part 续传）", flush=True)
-                return False
+                data = sess.get_partial(handle, offset, want, timeout=chunk_timeout)
+            except TimeoutError:
+                print(f"[下载] 读取超时（{chunk_timeout:.0f}s）于 {offset:,}/{size:,}", flush=True)
+                raise SessionBroken(f"0x101B 读取超时 @{offset}（.part 已保留 {offset:,} 字节）")
+            except (ConnectionError, OSError) as e:
+                print(f"[下载] 连接中断于 {offset:,}/{size:,}", flush=True)
+                raise SessionBroken(f"0x101B 连接断开 @{offset}: {e}")
+            except ValueError as e:
+                raise SessionBroken(f"0x101B 响应错误 @{offset}: {e}")
             if not data:
-                print(f"[下载] GetPartialObject 返回空数据（offset={offset}）", flush=True)
-                return False
+                raise SessionBroken(f"0x101B 返回空数据 @{offset}")
             f.write(data)
             f.flush()
             offset += len(data)
@@ -646,30 +658,29 @@ def new_guid_hex() -> str:
 
 
 # ---------- 接收循环 ----------
-def receive_loop(sess: NikonSession, out_dir: Path, watch_sec: float, chunk: int, exit_after_first: bool):
+def receive_loop(sess: NikonSession, out_dir: Path, deadline, chunk: int, exit_after_first: bool, chunk_timeout: float = 120.0) -> int:
     """等待自动发送队列并下载。
 
     采用「0x9010 常驻挂起」模型（与官方 WTU 一致）：
       - 连接就绪后立即发一次 0x9010 NEXT_TRANSFER(0x2001)，相机会阻塞到有文件入队再返回记录；
-      - 因此即使 ObjectAdded 事件丢失（例如文件在配对/重连期间入队、或相机界面已显示「正在上传」），
-        也能直接把队列里的文件取走并下载（0x1008 GetObjectInfo → 0x101B 分块 → .part 续传）；
+      - 因此即使 ObjectAdded 事件丢失（文件在配对/重连期间入队、或相机界面显示「正在上传」），也能直接取到并下载；
       - 下完一个后再次挂起 0x9010 取下一个（RAW+JPEG 会一条条给）。
-    注意：0x9010 挂起时不要断开连接（相机可能挂起，需开关一次相机 Wi-Fi 恢复）；想退出用 Ctrl+C 前先确保没有待发文件。
+    读取超时/连接被复位时抛 SessionBroken，由调用方断开重连（.part 断点续传）。
+    deadline 为 monotonic 时间戳（None=一直等）；到期退出时可能仍有 0x9010 挂着，会话不再发 CloseSession。
     """
     print(f"[接收] 已就绪：0x9010 已挂起等待相机自动发送队列；请用相机快门拍照（确认「自动发送」开启）", flush=True)
     print(f"        输出目录 {out_dir}", flush=True)
-    end = None if (not watch_sec or watch_sec <= 0) else time.monotonic() + watch_sec
     ok = 0
-    last_note = time.monotonic()
     while True:
         # 事件通道收到的事件只用于日志（下载由 0x9010 驱动）
         for code, params in sess.pop_events():
             if code == EVT_OBJECT_ADDED and params:
                 print(f"[事件] ObjectAdded handle=0x{params[0]:08X}（事件通道）", flush=True)
-        if end is not None:
-            remain = end - time.monotonic()
+        if deadline is not None:
+            remain = deadline - time.monotonic()
             if remain <= 0:
-                print("[接收] 监听到期，结束", flush=True)
+                print("[接收] 到结束时间了，脚本退出（若 0x9010 仍在等待，退出可能让相机挂起，必要时开关一次相机 Wi-Fi）", flush=True)
+                sess.ready = False  # 0x9010 挂起时不要发 CloseSession，直接断开
                 break
             tmo = max(1.0, remain)
         else:
@@ -677,25 +688,27 @@ def receive_loop(sess: NikonSession, out_dir: Path, watch_sec: float, chunk: int
         try:
             rec = sess.next_transfer(timeout=tmo)
         except TimeoutError:
-            # 只有 --watch 到期才会走到这里（或相机长时间无响应）
-            if end is None:
-                print("[等待] 0x9010 长时间无响应：继续等待（如相机界面已退出请重新进入「连接到计算机」）", flush=True)
-            continue
+            # 只有 deadline 到期（tmo=remaining）或相机长时间无响应才到这里
+            sess.ready = False
+            break
+        except SessionBroken:
+            raise
+        except (ConnectionError, OSError) as e:
+            raise SessionBroken(f"0x9010 连接断开：{type(e).__name__}: {e}")
         except Exception as e:
             print(f"[队列] 0x9010 出错：{type(e).__name__}: {e}", flush=True)
+            sess.ready = False
             break
         if rec is None:
             time.sleep(0.5)  # 相机返回非 OK（如 DeviceBusy）→ 稍后重试
             continue
         print(f"[队列] 0x9010 -> {rec['path']} handle=0x{rec['handle']:08X} {rec['size']:,} 字节", flush=True)
-        if download_record(sess, rec, out_dir, chunk):
+        if download_record(sess, rec, out_dir, chunk, chunk_timeout):
             ok += 1
             if exit_after_first:
                 return ok
         # 继续挂起 0x9010 取下一个
-        last_note = time.monotonic()
     return ok
-
 
 # ---------- 主流程 ----------
 def main():
@@ -707,6 +720,7 @@ def main():
     ap.add_argument("--watch", type=float, default=0.0, help="等待秒数；0=一直等（推荐，Ctrl+C 退出）。>0 到期自动退出：若此时 0x9010 仍挂起，退出可能让相机挂起（需开关一次相机 Wi‑Fi）")
     ap.add_argument("--out", help="输出目录（默认 <下载>/NikonMultiPull）")
     ap.add_argument("--chunk", type=int, default=1024 * 1024, help="0x101B 分块大小（默认 1MiB）")
+    ap.add_argument("--chunk-timeout", type=float, default=120.0, help="0x101B 单块读取超时秒数（默认 120；相机忙于连拍/写卡时可能几十秒无响应）")
     ap.add_argument("--first", action="store_true", help="收到 1 个文件后退出")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
@@ -804,18 +818,58 @@ def main():
     if not load_guid(None)[0]:
         save_guid(guid_hex, connected_host, sess.camera_name)
 
-    ok = 0
+    deadline = time.monotonic() + args.watch if (args.watch and args.watch > 0) else None
+    ok_total = 0
     try:
-        ok = receive_loop(sess, out_dir, args.watch, args.chunk, args.first)
+        while True:
+            try:
+                ok_total += receive_loop(sess, out_dir, deadline, args.chunk, args.first, args.chunk_timeout)
+                break  # 正常结束（deadline 到期）
+            except SessionBroken as e:
+                print(f"[会话] 连接/读取异常：{e}", flush=True)
+                try:
+                    sess._teardown()  # 原命令已超时/连接被复位：直接断开，不再发其它命令
+                except Exception:
+                    pass
+                if args.first and ok_total > 0:
+                    break
+                print("[重连] 用已保存 GUID 重新连接并续传（未完成的 .part 从断点继续）…", flush=True)
+                sess2 = None
+                for attempt in range(1, 7):
+                    time.sleep(1.5)
+                    s2 = NikonSession(connected_host, args.port, verbose=not args.quiet)
+                    try:
+                        s2.connect(guid_hex)
+                        sess2 = s2
+                        break
+                    except InitRejected as e2:
+                        print(f"[重连] 相机拒绝（InitFail）：{e2}", flush=True)
+                        s2._teardown()
+                        break
+                    except Exception as e2:
+                        s2._teardown()
+                        print(f"[重连] 第 {attempt} 次失败：{type(e2).__name__}: {e2}", flush=True)
+                if sess2 is None:
+                    print("\n[结果] 会话已断开且重连失败：相机多半已显示「连接失败」并退出界面。\n"
+                          "       处理：在相机上重新进入 网络菜单 → 连接到计算机（GUID 已保存，不要加 --pair），\n"
+                          "       然后重新运行本脚本；未传完的文件仍在相机自动发送队列里，本地 .part 会从断点续传。", flush=True)
+                    print(f"\n[结果] 本次已接收 {ok_total} 个文件；输出目录：{out_dir}", flush=True)
+                    return 0 if ok_total > 0 else 3
+                sess = sess2
+                print(f"[重连] 成功 camera={sess.camera_name}；继续挂起 0x9010 队列…", flush=True)
     except KeyboardInterrupt:
         print("\n[接收] 用户中断", flush=True)
+        try:
+            sess.ready = False  # 可能正有 0x9010 挂起，别发 CloseSession
+        except Exception:
+            pass
     finally:
         try:
             sess.close()
         except Exception:
             pass
-    print(f"\n[结果] 本次成功接收 {ok} 个文件；输出目录：{out_dir}", flush=True)
-    return 0 if ok > 0 else 2
+    print(f"\n[结果] 本次成功接收 {ok_total} 个文件；输出目录：{out_dir}", flush=True)
+    return 0 if ok_total > 0 else 2
 
 
 if __name__ == "__main__":
