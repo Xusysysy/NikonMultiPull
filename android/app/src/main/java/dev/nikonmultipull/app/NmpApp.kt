@@ -42,14 +42,20 @@ class NmpApp : Application() {
         )
     }
 
+    /** 多机照片传到同一个文件夹（设置开关的缓存值，供 MediaStoreStorage 同步读取） */
+    @Volatile var singleFolder: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
         // 应用启动即恢复已配对相机（前台服务未启动时也保证 Actor 存活于 appScope）
         appScope.launch {
             val settings = settingsRepo.current()
+            singleFolder = settings.singleFolder
             coordinator.applySettings(settings)
             coordinator.restore(profileStore.all())
         }
+        // 设置变化时同步缓存
+        appScope.launch { settingsRepo.settings.collect { singleFolder = it.singleFolder } }
     }
 }
 
@@ -64,7 +70,7 @@ class MediaStoreStorage(private val app: NmpApp) : TransferStorage {
         File(partDir, (relPath + name).replace('/', '_').replace('\\', '_') + ".part")
 
     override fun createSink(profile: CameraProfile, cameraName: String, info: ObjectInfo): Pair<DownloadSink, String> {
-        val relPath = Naming.relativePath(cameraName, profile.serial ?: profile.id)
+        val relPath = Naming.relativePath(cameraName, profile.serial ?: profile.id, singleFolder = app.singleFolder)
         val base = Naming.buildBaseName(info.filename, profile.id)
         // 冲突解析：MediaStore 同名条目或残留 .part 存在时追加 _1/_2…
         var name = base

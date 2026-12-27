@@ -57,9 +57,12 @@ interface TransferStorage {
 }
 
 /** 目录后端：<root>/Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<cameraId>.<ext> */
-class DirectoryStorage(private val rootDir: File) : TransferStorage {
+class DirectoryStorage(
+    private val rootDir: File,
+    private val singleFolder: () -> Boolean = { false },
+) : TransferStorage {
     override fun createSink(profile: CameraProfile, cameraName: String, info: ObjectInfo): Pair<DownloadSink, String> {
-        val relDir = Naming.relativePath(cameraName, profile.serial ?: profile.id)
+        val relDir = Naming.relativePath(cameraName, profile.serial ?: profile.id, singleFolder = singleFolder())
         val dir = File(rootDir, relDir)
         dir.mkdirs()
         val base = Naming.buildBaseName(info.filename, profile.id)
@@ -71,7 +74,7 @@ class DirectoryStorage(private val rootDir: File) : TransferStorage {
 
     override fun createSinkForExisting(profile: CameraProfile, cameraName: String, info: ObjectInfo, finalPath: String): DownloadSink {
         val finalFile = File(rootDir, finalPath)
-        val dir = finalFile.parentFile ?: File(rootDir, Naming.relativePath(cameraName, profile.serial ?: profile.id))
+        val dir = finalFile.parentFile ?: File(rootDir, Naming.relativePath(cameraName, profile.serial ?: profile.id, singleFolder = singleFolder()))
         dir.mkdirs()
         return DirectorySink(File(dir, "${finalFile.name}.part"), finalFile)
     }

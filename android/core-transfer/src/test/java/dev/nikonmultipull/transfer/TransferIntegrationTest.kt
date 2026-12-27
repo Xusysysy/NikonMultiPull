@@ -54,9 +54,9 @@ class TransferIntegrationTest {
 
     private fun newScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
 
-    private fun addActor(profile: CameraProfile, s: AppSettings = settings()): CameraActor {
+    private fun addActor(profile: CameraProfile, s: AppSettings = settings(), singleFolder: Boolean = false): CameraActor {
         val actor = CameraActor(
-            profile, { s }, repo, DirectoryStorage(tmp.root),
+            profile, { s }, repo, DirectoryStorage(tmp.root) { singleFolder },
             sessionFactory = { host, port, _ -> PtpIpSession(host, port, Dispatchers.IO) },
             log = { lvl, msg -> if (lvl == "ERROR" || lvl == "WARN") System.err.println("[test][$lvl] $msg") },
         )
@@ -152,6 +152,23 @@ class TransferIntegrationTest {
         assertArrayEquals(original, f.readBytes())
         assertFalse(File(done.finalPath!! + ".part").exists())
         assertTrue("应经历至少一次中断重试", (done.attempts) >= 1)
+    }
+
+    @Test fun singleFolderModeIgnoresCameraAndDate() = runBlocking {
+        val cm = cam("Nikon Z6III", "SN-FLAT")
+        val a = addActor(profile(cm, "10.234.123.133:15740"), singleFolder = true)
+        a.start(newScope())
+        a.pair()
+        waitUntil(8000) { a.status.value.state == CameraRuntimeState.ONLINE }
+        cm.addObject("DSC_0700.NEF", 40 * 1024)
+        waitUntil(15000) { repo.all().any { it.status == TransferStatus.DONE } }
+        val done = repo.all().first { it.status == TransferStatus.DONE }
+        val norm = done.finalPath!!.replace('\\', '/')
+        // 单文件夹：.../Pictures/NikonMultiPull/<文件名>，没有 相机名/日期 子目录
+        assertTrue(norm, norm.endsWith("Pictures/NikonMultiPull/DSC_0700_10.234.123.133_15740.NEF"))
+        val tail = norm.substringAfter("Pictures/NikonMultiPull/")
+        assertFalse("单文件夹下不应再有子目录: $tail", tail.contains('/'))
+        assertTrue(File(done.finalPath!!).exists())
     }
 
     @Test fun discardQueueDropsQueuedPhotosAndResumesNormalDownload() = runBlocking {

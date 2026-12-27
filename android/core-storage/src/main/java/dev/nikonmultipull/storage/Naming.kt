@@ -35,10 +35,10 @@ object Naming {
         return String.format(Locale.US, "%04d-%02d-%02d", d.year, d.monthValue, d.dayOfMonth)
     }
 
-    /** 显示名：<原文件名去扩展>_<cameraId>.<ext>（cameraId 插到扩展名之前） */
+    /** 显示名：<原文件名去扩展>_<cameraId>.<ext>（cameraId 插到扩展名之前；cameraId 可能含 ':' 如 host:port，需清洗） */
     fun buildBaseName(originalName: String, cameraId: String): String {
         val (stem, ext) = splitExt(originalName)
-        return "${stem}_$cameraId$ext"
+        return "${stem}_${sanitize(cameraId)}$ext"
     }
 
     /** 冲突解决：exists(displayName) 为真时依次尝试 _1、_2 … 返回 (name, suffix) */
@@ -53,9 +53,16 @@ object Naming {
         }
     }
 
-    /** MediaStore 相对目录（以 / 结尾） */
-    fun relativePath(cameraName: String, serial: String?, epochMs: Long = System.currentTimeMillis()): String =
-        "Pictures/NikonMultiPull/${cameraDirName(cameraName, serial)}/${dateDir(epochMs)}/"
+    /** 单文件夹模式的相对目录（所有相机、所有日期都平铺到这里） */
+    const val SINGLE_FOLDER_PATH = "Pictures/NikonMultiPull/"
+
+    /**
+     * MediaStore 相对目录（以 / 结尾）。
+     * singleFolder=true 时忽略机器与日期差异，统一返回 SINGLE_FOLDER_PATH。
+     */
+    fun relativePath(cameraName: String, serial: String?, epochMs: Long = System.currentTimeMillis(), singleFolder: Boolean = false): String =
+        if (singleFolder) SINGLE_FOLDER_PATH
+        else "Pictures/NikonMultiPull/${cameraDirName(cameraName, serial)}/${dateDir(epochMs)}/"
 
     fun mimeType(filename: String): String {
         val ext = splitExt(filename).second.lowercase(Locale.US)

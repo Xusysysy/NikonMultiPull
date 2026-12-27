@@ -12,18 +12,21 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.nikonmultipull.data.AppSettings
 import dev.nikonmultipull.transfer.CameraCoordinator
 
-/** 设置页（最简）：保存目录（MediaStore 相对路径）+ 日志 */
+/** 设置页（最简）：保存目录 + 多机同文件夹开关 + 日志 */
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
@@ -36,6 +39,20 @@ fun SettingsScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("设置", style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text("多机照片传到同一个文件夹", fontWeight = FontWeight.Medium)
+                        Text(
+                            "开启后所有相机、所有日期的照片都直接保存到 Pictures/NikonMultiPull/，忽略机器与日期差异",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                    Switch(
+                        checked = settings.singleFolder,
+                        onCheckedChange = { onSave(settings.copy(singleFolder = it)) },
+                    )
+                }
                 OutlinedTextField(saveDir, { saveDir = it }, label = { Text("保存目录（如 Pictures/NikonMultiPull）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { onSave(settings.copy(saveDir = saveDir.ifBlank { settings.saveDir })) }) { Text("保存") }

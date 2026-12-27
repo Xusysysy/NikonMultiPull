@@ -28,6 +28,15 @@ class StorageTest {
         assertEquals("DSC_0001_SN1.JPG", Naming.buildBaseName("DSC_0001.JPG", "SN1"))
     }
 
+    @Test fun singleFolderIgnoresCameraAndDate() {
+        val ms = java.time.LocalDate.of(2026, 12, 27).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        assertEquals(Naming.SINGLE_FOLDER_PATH, Naming.relativePath("Nikon Z6III", "SN1", ms, singleFolder = true))
+        assertEquals(Naming.SINGLE_FOLDER_PATH, Naming.relativePath("Z7II", "SN2", ms + 86400000, singleFolder = true))
+        assertEquals("Pictures/NikonMultiPull/", Naming.SINGLE_FOLDER_PATH)
+        // 默认仍按 相机/日期 分层
+        assertTrue(Naming.relativePath("Nikon Z6III", "SN1", ms).contains("2026-12-27/"))
+    }
+
     @Test fun conflictSuffixIncrementsAndKeepsExtension() {
         val taken = mutableSetOf<String>()
         val exists: (String) -> Boolean = { !taken.add(it) }

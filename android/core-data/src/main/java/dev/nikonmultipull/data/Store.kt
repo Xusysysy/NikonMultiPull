@@ -23,6 +23,8 @@ data class AppSettings(
     val transferTimeoutMs: Int = 120000,
     val chunkBytes: Int = 1024 * 1024,
     val autoPullDefault: Boolean = true,
+    /** 多机照片传到同一个文件夹：忽略机器与日期差异，全部平铺到 Pictures/NikonMultiPull/ */
+    val singleFolder: Boolean = false,
 )
 
 /** CameraProfile：id、显示名、IP、序列号/型号、GUID、配对状态、最后在线时间、自动拉取开关 */
@@ -74,6 +76,7 @@ object SettingsKeys {
     val backoff = intPreferencesKey("object_not_ready_backoff_ms")
     val timeout = intPreferencesKey("transfer_timeout_ms")
     val autoPull = booleanPreferencesKey("auto_pull_default")
+    val singleFolder = booleanPreferencesKey("single_folder")
 }
 
 class SettingsRepository(private val context: Context) {
@@ -90,6 +93,7 @@ class SettingsRepository(private val context: Context) {
             objectNotReadyBackoffMs = p[SettingsKeys.backoff] ?: d.objectNotReadyBackoffMs,
             transferTimeoutMs = p[SettingsKeys.timeout] ?: d.transferTimeoutMs,
             autoPullDefault = p[SettingsKeys.autoPull] ?: d.autoPullDefault,
+            singleFolder = p[SettingsKeys.singleFolder] ?: d.singleFolder,
         )
     }
 
@@ -109,6 +113,7 @@ class SettingsRepository(private val context: Context) {
             p[SettingsKeys.backoff] = n.objectNotReadyBackoffMs
             p[SettingsKeys.timeout] = n.transferTimeoutMs
             p[SettingsKeys.autoPull] = n.autoPullDefault
+            p[SettingsKeys.singleFolder] = n.singleFolder
         }
     }
 }
