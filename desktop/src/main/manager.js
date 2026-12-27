@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS = {
   objectNotReadyRetries: 8,
   objectNotReadyBackoffMs: 400,
   reconnectBackoffMs: [1000, 2000, 5000, 10000],
+  singleFolder: false, // 多机照片传到同一个文件夹：忽略机器与日期差异，平铺到保存目录
 };
 
 /** 需要重连才能恢复的错误码（会话已失步或连接已断，不能在同一会话继续发命令） */
@@ -48,7 +49,11 @@ class CameraActor {
     this.session = null;
     this.stats = { downloaded: 0, failed: 0, lastPhoto: null };
     this.lastError = null;
-    this.transfer = null; // {filename, bytes, size} 当前下载进度（与连接状态分离，避免「下载中/已连接」闪烁）
+    this.transfer = null; // {filename, bytes, size, speedBps} 当前下载进度/速度（与连接状态分离，避免「下载中/已连接」闪烁）
+    this.speedBps = 0;
+    this.lastSpeedBytes = 0;
+    this.lastSpeedTs = 0;
+    this.discardUntilMs = 0; // 丢弃窗口：窗口内相机队列交出的文件读出但不保存
     this.stopped = true;
     this.backoffIdx = 0;
     this._loopPromise = null;
@@ -129,6 +134,62 @@ class CameraActor {
     }
   }
 
+  /** 丢弃队列中照片：进入丢弃窗口（4s，每丢一项延长 2.5s）；清理本地未完成记录与 .part；返回是否在线 */
+  discardQueue() {
+    const connected = !this.stopped && !!this.session;
+    this.discardUntilMs = Date.now() + 4000;
+    this.log('info', '丢弃队列中照片：相机自动发送队列里的照片将不被保存');
+    this._clearLocalPending().catch(() => {});
+    return connected;
+  }
+
+  _isDiscarding() { return Date.now() < this.discardUntilMs; }
+
+  async _clearLocalPending() {
+    const saveDir = this.manager.saveDir();
+    for (const rec of [...this.manager.records.values()]) {
+      if (rec.cameraId !== this.profile.id || rec.status === 'DONE') continue;
+      if (rec.finalPath) { try { await fsp.rm(path.join(saveDir, `${rec.finalPath}.part`), { force: true }); } catch { /* ignore */ } }
+      this.manager.records.delete(rec.dedupeKey);
+    }
+    this.manager.save();
+    this.emitState();
+  }
+
+  async _discardLocal(queueRecord) {
+    const key = N.dedupeKey({ cameraId: this.profile.id, handle: queueRecord.handle, filename: queueRecord.filename, size: queueRecord.size });
+    const rec = this.manager.records.get(key);
+    if (rec && rec.status !== 'DONE') {
+      if (rec.finalPath) { try { await fsp.rm(path.join(this.manager.saveDir(), `${rec.finalPath}.part`), { force: true }); } catch { /* ignore */ } }
+      this.manager.records.delete(key);
+      this.manager.save();
+      this.emitState();
+    }
+  }
+
+  /** 开始传输（或丢弃/去重读出）：重置速度采样并立即推给 UI（显示「下载中」） */
+  beginTransfer(filename, size, bytes) {
+    this.speedBps = 0;
+    this.lastSpeedBytes = bytes;
+    this.lastSpeedTs = Date.now();
+    this.transfer = { filename, bytes, size, speedBps: 0 };
+    this.emitState();
+  }
+
+  /** 推进传输：按 250ms 窗口算瞬时速度并平滑（EMA 0.6/0.4），节流推给 UI */
+  advanceTransfer(filename, bytes, size) {
+    const now = Date.now();
+    const dt = now - this.lastSpeedTs;
+    if (dt >= 250) {
+      const inst = Math.max(0, Math.round(((bytes - this.lastSpeedBytes) * 1000) / dt));
+      this.speedBps = this.speedBps <= 0 ? inst : Math.round((this.speedBps * 6 + inst * 4) / 10);
+      this.lastSpeedBytes = bytes;
+      this.lastSpeedTs = now;
+      this.transfer = { filename, bytes, size, speedBps: this.speedBps };
+      this.emitState();
+    }
+  }
+
   /** 会话就绪后：一直挂起 0x9010 NEXT_TRANSFER；相机给出文件就下载（会话失步/断开则抛错交给 _loop 重连） */
   async _serve(session) {
     let skipStreak = 0;
@@ -136,6 +197,20 @@ class CameraActor {
       if (this.stopped || this.session !== session) return;
       const rec = await session.nextTransfer({ timeoutMs: NEXT_TRANSFER_IDLE_MS });
       if (!rec) { await sleep(500); continue; } // DeviceBusy：队列暂空，稍后再挂起
+      if (this._isDiscarding()) {
+        // 丢弃模式：读出数据但不落盘（相机侧完成该项并清空队列），窗口内连续丢弃
+        this.log('info', `丢弃队列项：${rec.path}（不保存）`);
+        await this._discardLocal(rec);
+        this.beginTransfer(rec.filename, rec.size, 0);
+        try {
+          await this._drainObject(session, rec.handle, rec.size, rec.filename);
+        } finally {
+          this.transfer = null;
+          this.emitState();
+          this.discardUntilMs = Math.max(this.discardUntilMs, Date.now() + 2500);
+        }
+        continue;
+      }
       this.log('info', `自动发送队列：${rec.path}（handle=0x${Number(rec.handle).toString(16)}，${rec.size} 字节）`);
       let outcome = null;
       try {
@@ -158,9 +233,10 @@ class CameraActor {
     }
   }
 
-  /** 完整读出对象数据并丢弃（不落盘）：用于已下载项的重复下发，让相机完成该队列项 */
-  async _drainObject(session, handle, size) {
+  /** 完整读出对象数据并丢弃（不落盘）：用于「丢弃队列」与「已下载项的重复下发」，让相机完成该队列项 */
+  async _drainObject(session, handle, size, filename) {
     const s = this.manager.settings;
+    const name = filename || this.transfer?.filename || `handle-${handle}`;
     let offset = 0;
     while (offset < size) {
       if (this.stopped || this.session !== session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
@@ -168,8 +244,7 @@ class CameraActor {
       const chunk = await session.getPartialObject(handle, offset, want, { timeoutMs: s.transferTimeoutMs });
       if (!chunk || chunk.length === 0) throw Object.assign(new Error('GetPartialObject 返回空数据'), { code: 'DOWNLOAD_INTERRUPTED' });
       offset += chunk.length;
-      this.transfer = { filename: this.transfer?.filename || `handle-${handle}`, bytes: offset, size };
-      this.emitState();
+      this.advanceTransfer(name, offset, size);
     }
   }
 
@@ -207,8 +282,8 @@ class CameraActor {
     if (existing && existing.status === 'DONE' && existing.finalPath && fs.existsSync(path.join(this.manager.saveDir(), existing.finalPath))) {
       // 已下载过的项被相机重新下发：把数据读完并丢弃（让相机完成该项），不重复保存
       this.log('debug', `去重：已下载 ${filename}（读出并丢弃，让相机完成队列项）`);
-      this.transfer = { filename, bytes: 0, size };
-      try { await this._drainObject(session, handle, size); } finally { this.transfer = null; }
+      this.beginTransfer(filename, size, 0);
+      try { await this._drainObject(session, handle, size, filename); } finally { this.transfer = null; this.emitState(); }
       return 'skipped';
     }
     const cameraName = session.cameraName || this.profile.cameraName || this.profile.name;
@@ -224,6 +299,7 @@ class CameraActor {
         { id: this.profile.id, name: cameraName, serial: this.profile.serial || this.profile.id },
         { filename, size }, Date.now(),
         (rel) => this.manager.existsFileOrRecord(rel, key),
+        !!s.singleFolder,
       );
       rec.finalPath = target.relPath;
     }
@@ -237,28 +313,41 @@ class CameraActor {
     await fsp.mkdir(path.dirname(destAbs), { recursive: true });
 
     let offset = 0;
+    let discarded = false;
     try {
       const st = await fsp.stat(partAbs);
       if (st.isFile() && st.size <= size) offset = st.size; else if (st.size > size) { await fsp.rm(partAbs, { force: true }); offset = 0; }
     } catch { /* 无 .part */ }
-    this.transfer = { filename, bytes: offset, size };
+    this.beginTransfer(filename, size, offset);
     let fd = null;
     try {
       fd = await fsp.open(partAbs, offset > 0 ? 'r+' : 'w+');
       await fd.truncate(offset);
       while (offset < size) {
         if (this.stopped || this.session !== session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
+        if (this._isDiscarding()) discarded = true;
         const want = Math.min(s.chunkBytes, size - offset);
         const chunk = await session.getPartialObject(handle, offset, want, { timeoutMs: s.transferTimeoutMs });
         if (!chunk || chunk.length === 0) throw Object.assign(new Error('GetPartialObject 返回空数据'), { code: 'DOWNLOAD_INTERRUPTED' });
-        await fd.write(chunk, 0, chunk.length, offset);
         offset += chunk.length;
-        rec.bytes = offset;
-        this.transfer = { filename, bytes: offset, size };
-        this.manager.emit('progress', { dedupeKey: key, written: offset, total: size });
-        this.emitState(); // 让渲染层实时看到「正在接收 + 百分比」
+        if (!discarded) {
+          await fd.write(chunk, 0, chunk.length, offset - chunk.length);
+          rec.bytes = offset;
+          this.advanceTransfer(filename, offset, size);
+          this.manager.emit('progress', { dedupeKey: key, written: offset, total: size });
+        }
       }
       await fd.close(); fd = null;
+      if (discarded) {
+        // 下载途中点了「丢弃队列」：继续读完（上面循环已读完），丢弃本地 .part 与记录
+        try { await fsp.rm(partAbs, { force: true }); } catch { /* ignore */ }
+        this.manager.records.delete(key);
+        this.manager.save();
+        this.transfer = null;
+        this.emitState();
+        this.log('info', `已丢弃队列项 ${filename}（不保存）`);
+        return 'discarded';
+      }
       if (offset !== size) throw Object.assign(new Error(`数据长度不符：期望 ${size}，实得 ${offset}`), { code: 'DOWNLOAD_INTERRUPTED' });
       // 原子重命名（同目录 rename）
       try {
@@ -339,14 +428,13 @@ class CameraActor {
 }
 
 class CameraManager extends EventEmitter {
-  constructor({ saveDir, stateFile, fakeCameras = [] } = {}) {
+  constructor({ saveDir, stateFile } = {}) {
     super();
     this.stateFile = stateFile || path.join(saveDir || process.cwd(), 'desktop-state.json');
     this.defaultSaveDir = saveDir || path.join(require('node:os').homedir(), 'Pictures', 'NikonMultiPull');
     this.settings = { ...DEFAULT_SETTINGS, saveDir: this.defaultSaveDir };
     this.cameras = new Map();
     this.records = new Map();
-    this.fakeCameras = fakeCameras;
     this.started = false;
     this.logs = [];
     this.load();
@@ -443,8 +531,13 @@ class CameraManager extends EventEmitter {
   async stop() {
     this.started = false;
     for (const a of this.cameras.values()) a.stop();
-    for (const fc of this.fakeCameras) await fc.stop().catch(() => {});
     this.save();
+  }
+
+  /** 丢弃某台相机队列中尚未保存的照片（相机自动发送队列 + 本地未完成记录） */
+  discardQueue(cameraId) {
+    const a = this.cameras.get(cameraId);
+    return a ? a.discardQueue() : false;
   }
 
   updateSettings(patch) {

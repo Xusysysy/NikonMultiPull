@@ -183,3 +183,52 @@ test('去重：同一队列项重复下发（相机重发同一 handle/文件）
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('单文件夹模式：忽略机器与日期，照片直接平铺到保存目录根', async () => {
+  const { dir, saveDir, manager } = setup();
+  manager.updateSettings({ singleFolder: true });
+  const cam = new FakeCamera({ name: 'Nikon Z6III', serial: 'SN-FLAT' });
+  await cam.start();
+  await manager.start();
+  const actor = manager.addCamera({ host: '127.0.0.1', port: cam.port, name: cam.name, serial: cam.serial, id: '10.234.123.133:15740' });
+  try {
+    await actor.pair();
+    await waitFor(() => actor.state === 'ONLINE', 8000);
+    const h = cam.addObject('DSC_0700.NEF', 64 * 1024);
+    await waitFor(() => recs(manager).some((r) => r.status === 'DONE'), 15000);
+    const done = recs(manager).find((r) => r.status === 'DONE');
+    // 平铺：没有相机/日期子目录，文件名中的 cameraId 冒号被清洗
+    assert.equal(done.finalPath, 'DSC_0700_10.234.123.133_15740.NEF');
+    assert.ok(fs.existsSync(path.join(saveDir, done.finalPath)));
+    assert.deepEqual(fs.readFileSync(path.join(saveDir, done.finalPath)), cam.objects.get(h).data);
+  } finally {
+    await manager.stop(); await cam.stop().catch(() => {}); fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('丢弃队列：窗口内入队的照片读出但不保存，窗口过期后恢复正常下载', async () => {
+  const { dir, saveDir, manager } = setup();
+  const cam = new FakeCamera({ name: 'Nikon Z6III', serial: 'SN-DROP' });
+  await cam.start();
+  await manager.start();
+  const actor = manager.addCamera({ host: '127.0.0.1', port: cam.port, name: cam.name, serial: cam.serial, id: 'cam-drop' });
+  try {
+    await actor.pair();
+    await waitFor(() => actor.state === 'ONLINE', 8000);
+    const before = cam.stats.partialReads;
+    assert.equal(actor.discardQueue(), true);
+    cam.addObject('drop1.jpg', 40 * 1024);
+    cam.addObject('drop2.jpg', 44 * 1024);
+    await waitFor(() => cam.stats.partialReads >= before + 2, 15000);
+    assert.equal(recs(manager).filter((r) => r.status === 'DONE').length, 0, '丢弃窗口内不应保存');
+    await sleep(4600); // 等丢弃窗口过期
+    const h3 = cam.addObject('keep.jpg', 48 * 1024);
+    await waitFor(() => recs(manager).some((r) => r.status === 'DONE'), 15000);
+    const done = recs(manager).filter((r) => r.status === 'DONE');
+    assert.equal(done.length, 1);
+    assert.ok(done[0].finalPath.endsWith('keep_cam-drop.jpg'));
+    assert.deepEqual(fs.readFileSync(path.join(saveDir, done[0].finalPath)), cam.objects.get(h3).data);
+  } finally {
+    await manager.stop(); await cam.stop().catch(() => {}); fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

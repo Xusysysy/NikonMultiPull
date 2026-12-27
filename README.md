@@ -40,7 +40,8 @@
   3. 自动扫描本机 /24 网段 15740 端口，列出在线设备（**已连接的灰色不可选**）；
   4. 选择后自动配对连接，相机屏幕出现「配对完成」时在相机上按【确定】；
   5. 连接成功自动返回设备页。
-- **保存位置**：`Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<相机ID>.<ext>`
+- **保存位置**：`Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<相机ID>.<ext>`（设置里可开「多机照片传到同一个文件夹」平铺保存）
+- **桌面端（Windows / Electron）与手机端同款布局**：顶栏 `设备` · `＋ 添加设备` · `设置`；同样的设备表格（设备 | 状态 | 下载[下载中+实时速度] | 操作[丢弃队列/移除(二次确认)]）、添加设备分步引导（指导开启「连接到计算机」→ 自动扫描 → 选择在线设备，已连接灰显 → 配对 → 相机按确定 → 已连接）、设置（保存目录 + 多机同文件夹开关 + 日志）。**无仿真入口**，只连接真实相机。
 
 ---
 
@@ -74,7 +75,7 @@
 # 桌面端：直接打开 release 里的安装包或便携版；也可从源码运行
 cd desktop
 npm install
-npm start
+npm start      # 打开后点顶栏「＋ 添加设备」，按引导操作（与手机端一致）
 
 # Python 单文件验证脚本（仅标准库，自动扫描/连接/下载到「下载」文件夹）
 python tools/nikon_pull.py                 # 自动扫描 + 连接 + 一直等待拍照回传
@@ -96,7 +97,7 @@ python tools/nikon_pull.py --host 10.234.123.133 --watch 300
 | 连续回传 | 25 张 NEF（DSC_0580–0604，约 460 MB）连续拉取无残留 `.part` |
 | 断点续传 | 下载中途断开 → 自动重连 → 从 `.part`（17 MiB）续传完成 18,719,744 B |
 | 手机端 | 配对 → 已连接 → 自动拉取 26 张 NEF 至 MediaStore，零崩溃 |
-| 多机 | 3 台仿真相机同时在线并发下载；一台关机不影响其它，重新上线自动重连（自动化测试） |
+| 多机 | 3 台测试用 Fake 相机同时在线并发下载；一台关机不影响其它，重新上线自动重连（自动化测试） |
 
 > 协议细节（小端帧格式、`0x9010` 记录结构、`0x101B` 分块、`ObjectAdded` 与队列 handle 不同、重连不重发 `ObjectAdded`、`0x9010` 挂起注意事项）见 [docs/TESTING.md](docs/TESTING.md) 第 8–11 节。
 
@@ -130,7 +131,7 @@ NikonMultiPull/
 │   ├── feature-settings        Compose：设置页
 │   ├── app                     MainActivity、PullService 前台服务、MediaStoreStorage
 │   └── dist/NikonMultiPull-debug.apk
-├── desktop/                    Windows 桌面端（Electron，同一套协议与管理模型）+ 仿真相机
+├── desktop/                    Windows 桌面端（Electron，与手机端同款 UI 与逻辑：设备表格 / 添加设备引导 / 丢弃队列 / 设置；无仿真入口）
 ├── tools/nikon_pull.py         单文件 Python 验证脚本（标准库）
 ├── docs/                       架构说明 / 测试报告 / 计划
 └── README.md
@@ -147,8 +148,8 @@ NikonMultiPull/
 | Android `core-ptpip` | 24 | 帧编解码、握手、配对、0x9010/0x101B、断线重连、续传、多相机并发、重复事件 |
 | Android `core-storage` | 9 | 命名/去重/冲突、`.part` 续传、MediaStore 逻辑 |
 | Android `core-transfer` | 5 | 配对自动下载、3 相机并发、掉线/重启重连、下载中断续传、丢弃队列 |
-| 桌面端 Node | 33 | 帧/解析/命名/续传 + Fake 会话集成 + CameraManager 多机/中断/去重/冲突 |
-| Electron E2E | 1 | 3 台仿真相机：配对 → 自动回传 6 张 → 校验 |
+| 桌面端 Node | 35 | 帧/解析/命名/续传 + Fake 会话集成 + CameraManager 多机/中断/去重/冲突/单文件夹/丢弃队列 |
+| Electron E2E | 1 | 测试进程内 Fake 相机：添加设备引导（扫描→选择）→ 配对连接 → 自动回传 → 单文件夹 → 丢弃队列 → 移除二次确认 |
 
 ```powershell
 # Android

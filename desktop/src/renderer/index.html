@@ -11,64 +11,61 @@
   <div class="brand">
     <span class="logo">NMP</span>
     <h1>NikonMultiPull</h1>
-  </div>
-  <div class="top-actions">
     <span id="summary" class="summary"></span>
-    <button id="btnScan" class="btn primary">扫描相机</button>
-    <button id="btnAdd" class="btn">手动添加 IP</button>
-    <button id="btnSim" class="btn">仿真相机</button>
-    <button id="btnShoot" class="btn">仿真拍摄</button>
-    <button id="btnSimStop" class="btn ghost">停止仿真</button>
   </div>
+  <nav class="nav">
+    <button class="nav-btn active" data-nav="devices">设备</button>
+    <button class="nav-btn" data-nav="wizard">＋ 添加设备</button>
+    <button class="nav-btn" data-nav="settings">设置</button>
+  </nav>
 </header>
 
 <main>
-  <section>
-    <h2>相机</h2>
-    <div id="cameraList" class="camera-list"></div>
-  </section>
-
-  <section>
-    <div class="row between">
-      <h2>照片 <span id="photoCount" class="count"></span></h2>
-      <div class="row">
-        <button id="btnChooseDir" class="btn">选择保存目录</button>
-        <button id="btnOpenDir" class="btn">打开目录</button>
+  <!-- 设备页：表格（设备 | 状态 | 下载 | 操作） -->
+  <section id="viewDevices" class="view active">
+    <h2>设备 <span id="deviceCount" class="count"></span></h2>
+    <div class="table">
+      <div class="thead row">
+        <span class="col-name">设备</span>
+        <span class="col-state">状态</span>
+        <span class="col-dl">下载</span>
+        <span class="col-act">操作</span>
       </div>
+      <div id="deviceRows"></div>
     </div>
-    <div class="save-dir">保存到：<code id="saveDirText"></code></div>
-    <table class="records">
-      <thead><tr><th>文件</th><th>相机</th><th>大小</th><th>状态</th><th>时间</th></tr></thead>
-      <tbody id="recordsBody"></tbody>
-    </table>
   </section>
 
-  <details class="logs">
-    <summary>日志</summary>
-    <pre id="logView"></pre>
-  </details>
+  <!-- 添加设备引导 -->
+  <section id="viewWizard" class="view">
+    <div class="wizard">
+      <h2 id="wizTitle">添加设备</h2>
+      <div id="wizBody"></div>
+    </div>
+  </section>
+
+  <!-- 设置页 -->
+  <section id="viewSettings" class="view">
+    <h2>设置</h2>
+    <div class="setting-row">
+      <div class="setting-text">
+        <div class="setting-title">多机照片传到同一个文件夹</div>
+        <div class="hint">开启后所有相机、所有日期的照片都直接保存到保存目录，忽略机器与日期差异</div>
+      </div>
+      <input type="checkbox" id="chkSingleFolder" class="switch" />
+    </div>
+    <div class="setting-row">
+      <div class="setting-text">
+        <div class="setting-title">保存目录</div>
+        <div class="hint"><code id="saveDirText"></code></div>
+      </div>
+      <div class="row"><button id="btnChooseDir" class="btn">选择…</button><button id="btnOpenDir" class="btn">打开</button></div>
+    </div>
+    <details class="logs">
+      <summary>日志</summary>
+      <pre id="logView"></pre>
+    </details>
+  </section>
 </main>
-
-<!-- 手动添加 IP -->
-<div id="modalAdd" class="modal hidden">
-  <div class="modal-box">
-    <h3>添加相机 IP</h3>
-    <p class="hint">相机需与电脑在同一 Wi-Fi（STA 模式），相机上进入：网络菜单 → 连接到计算机。端口默认 15740。</p>
-    <label>IP 地址<input id="addHost" type="text" placeholder="例如 10.234.123.133" /></label>
-    <label>端口<input id="addPort" type="number" value="15740" /></label>
-    <div class="row right"><button id="addCancel" class="btn ghost">取消</button><button id="addOk" class="btn primary">添加</button></div>
-  </div>
-</div>
-
-<!-- 配对 -->
-<div id="modalPin" class="modal hidden">
-  <div class="modal-box">
-    <h3 id="pinTitle">配对照相机</h3>
-    <p class="hint">请先在相机上进入：网络菜单 → 连接到计算机（屏幕显示相机名/配对界面）。点击「开始配对」后，相机屏幕会显示 PIN 或「配对完成」，按相机上的 OK 即可；以后启动自动重连。</p>
-    <div id="pinError" class="error"></div>
-    <div class="row right"><button id="pinCancel" class="btn ghost">取消</button><button id="pinOk" class="btn primary">开始配对</button></div>
-  </div>
-</div>
 
 <div id="toast" class="toast hidden"></div>
 <script src="app.js"></script>

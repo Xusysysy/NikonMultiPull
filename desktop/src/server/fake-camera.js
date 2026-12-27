@@ -114,11 +114,11 @@ class FakeCamera {
     }
   }
 
-  async start(port = 0) {
+  async start(port = 0, host = '127.0.0.1') {
     this.server = net.createServer((sock) => this._onConn(sock));
     await new Promise((res, rej) => {
       this.server.once('error', rej);
-      this.server.listen(port, '127.0.0.1', () => { this.port = this.server.address().port; res(); });
+      this.server.listen(port, host, () => { this.port = this.server.address().port; res(); });
     });
     return this.port;
   }

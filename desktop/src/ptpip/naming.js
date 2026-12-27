@@ -58,9 +58,11 @@ function resolveConflict(relDir, baseName, exists) {
   return { relPath: candidate, suffix: n };
 }
 
-function targetRelPath(camera, info, ms = Date.now(), exists = () => false) {
-  const relDir = path.posix.join('NikonMultiPull', cameraDirName(camera), dateDir(ms));
+function targetRelPath(camera, info, ms = Date.now(), exists = () => false, singleFolder = false) {
   const base = buildBaseName(info.filename, camera.id);
+  // 多机照片传到同一个文件夹：忽略机器与日期差异，直接平铺到保存目录
+  if (singleFolder) return resolveConflict('', base, exists);
+  const relDir = path.posix.join('NikonMultiPull', cameraDirName(camera), dateDir(ms));
   return resolveConflict(relDir, base, exists);
 }
 
