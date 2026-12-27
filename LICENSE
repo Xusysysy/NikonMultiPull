@@ -1,0 +1,76 @@
+NikonMultiPull Non-Commercial License (v1.0)
+==============================================
+
+Copyright (c) 2026 linxc (https://github.com/Xusysysy/NikonMultiPull)
+All rights reserved.
+
+This software and associated documentation files (the "Software") are licensed
+under the following terms. By using, copying, modifying or distributing the
+Software, you agree to be bound by them.
+
+1. GRANT — NON-COMMERCIAL USE AND DERIVATIVE WORKS
+   You are permitted, free of charge, to:
+   a) use, copy and run the Software for personal, educational, research or
+      other non-commercial purposes;
+   b) modify the Software and create derivative works based on it
+      ("secondary development" / 二次开发);
+   c) redistribute the Software and derivative works, in source or binary form,
+      provided that:
+      - this license text is included in full and kept unchanged;
+      - the original copyright notice and the name "NikonMultiPull" are retained
+        in the source and in any user-visible "about" / credits section;
+      - any derivative work is clearly marked as modified, with a short note of
+        what was changed;
+      - derivative works remain subject to this same license (non-commercial),
+        unless the copyright holder grants a separate written permission.
+
+2. RESTRICTIONS — NO COMMERCIAL USE
+   Commercial use of the Software or of any derivative work is NOT permitted
+   without the prior written permission of the copyright holder. This includes,
+   without limitation:
+   a) selling, renting, licensing or otherwise monetizing the Software or
+      derivative works;
+   b) bundling the Software (or derivative works) into a commercial product,
+      commercial service, or a paid hardware/software package;
+   c) providing paid services, paid support or paid distribution whose value
+      substantially derives from the Software;
+   d) using the Software as part of a commercial photo-delivery / studio
+      workflow in which the Software itself is sold or charged for.
+
+3. NO TRADEMARK / NO AFFILIATION
+   "Nikon", "Z6III", "SnapBridge", "Wireless Transmitter Utility" and other
+   marks are the property of their respective owners. This project is an
+   independent, unofficial implementation and is not affiliated with, endorsed
+   by, or sponsored by Nikon Corporation.
+
+4. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+   IN THE SOFTWARE — including, without limitation, camera malfunction, camera
+   hang or settings loss, data loss, or lost photos.
+
+5. TERMINATION
+   Any use that violates the terms of this license automatically terminates
+   your rights under it. Upon termination you must stop using and destroy all
+   copies of the Software and derivative works.
+
+6. COMMERCIAL LICENSING
+   For commercial use, please contact the copyright holder to obtain a
+   separate written license.
+
+-------------------------------------------------------------------------------
+中文摘要（以英文条款为准）：
+  - 允许：个人 / 学习 / 研究 / 其他非商业用途使用、复制、修改与二次开发；
+    再分发时须保留本许可全文、原作者署名与 "NikonMultiPull" 名称，注明修改，
+    且衍生作品同样遵循本「非商业」许可。
+  - 禁止：未经作者书面许可的任何商业用途（出售、租赁、收费分发、集成进商业
+    产品/服务、以本软件为核心的收费服务等）。
+  - 免责：软件按「现状」提供，不提供任何明示或默示担保；因使用本软件造成的
+    相机异常、数据丢失等损失，作者不承担责任。
+  - 本项目为独立非官方实现，与尼康公司无关。
+  - 商业授权请联系作者。
+-------------------------------------------------------------------------------

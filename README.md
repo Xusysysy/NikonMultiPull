@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-Compose%20%2B%20Coroutines-7F52FF?logo=kotlin&logoColor=white)](#-技术栈)
 [![Desktop](https://img.shields.io/badge/Desktop-Windows%20(Electron)-47848F?logo=electron&logoColor=white)](#-快速开始)
 [![Protocol](https://img.shields.io/badge/PTP%2FIP-Z6III%20实测%20小端-FF6F00)](#-实测数据尼康-z6iii)
-[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![License](https://img.shields.io/badge/License-NonCommercial%20%C2%B7%20Derivatives%20OK-blueviolet)](LICENSE)
 
 ---
 
@@ -174,4 +174,11 @@ cd desktop; npm test; node test/e2e-electron.js; npm run dist
 
 ## 📄 License
 
-[MIT](LICENSE) © 2026 linxc
+**非商业许可（可二次开发）** — 详见 [LICENSE](LICENSE)：
+
+- ✅ 个人 / 学习 / 研究等**非商业用途**自由使用、复制、修改、**二次开发**与再分发
+- ✅ 二次开发须保留本许可全文、原作者署名与项目名，注明修改，且衍生作品同样遵循非商业许可
+- ❌ **禁止任何商业用途**（出售、租赁、收费分发、集成进商业产品/服务等），商业授权请联系作者
+- ⚠️ 软件按「现状」提供，不提供担保；本项目为独立非官方实现，与尼康公司无关
+
+© 2026 linxc
