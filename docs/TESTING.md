@@ -177,3 +177,23 @@ pm test 32/32 通过（unit 15 + integration 12 + manager 5）；Electron E2E（
 - Android：37/37 通过（ptpip 12+12、storage 9、transfer 4）；:app:assembleDebug 成功，APK 更新为 ndroid/dist/NikonMultiPull-debug.apk。
 
 **已知限制**：Android 12 及以下无法通过公开 API 缩短 keepalive 空闲时间（仍为系统默认 2 小时），相机掉电时依赖系统 TCP 栈的最终超时/或用户重启 App 触发重连；Android 13+ 为 4s keepalive。
+
+## 12. Android UI 重构 + 闪烁/卡住修复 + 丢弃队列（2026-12-27）
+
+**Android UI**
+- 顶部留安全区域：Scaffold 的 content padding 应用到内容区（状态栏 + 底部导航栏）。
+- 底栏三项：左「设备」/ 中「＋（添加设备）」/ 右「设置」。
+- 设备页改为表格：设备（名+IP）/ 状态 / 进度（下载进度条 + 百分比 + 字节）/ 操作（丢弃队列、移除）；不再显示已下载照片列表。
+- 添加设备引导（点「＋」进入）：① 指导开启尼康「连接到计算机（连接至 PC）」并与手机同一局域网 → ② 相机停在显示相机名/等待连接界面后点「开始搜索」→ ③ TCP 扫描本机 /24 的 15740（超时 1s/并发 48，没扫到自动补扫 1.6s/24）并列出在线设备（已连接的灰显不可选）→ ④ 选择后连接（0x952B→0x935A 配对；相机屏幕显示「配对完成」时需在相机上按确定；等到 ONLINE）→ ⑤ 连接成功自动返回设备页。
+- 设置页保持：保存目录 + 导出日志 + 日志列表。
+
+**修复：偶发「下载中 ↔ 已连接」反复跳 + 下载卡住**
+- 状态与进度分离：CameraStatus.state 只表示连接状态（UNPAIRED/CONNECTING/PAIRING/ONLINE/OFFLINE），下载进度放到 CameraStatus.transfer{filename,bytes,size,percent}；下载过程不再改连接状态，从根上消除闪烁。
+- 已下载项被相机重新下发时：不再直接 return 空转，而是把该对象数据完整读出并丢弃（让相机完成该队列项），连续 3 次重复下发则断开重连同步。
+- 桌面端同步：同样的状态/进度分离（	ransfer 字段 + 卡片进度条）与去重时读出丢弃逻辑；修复 cameraId 含 :（如 10.234.123.133:15740）导致 Windows 重命名失败（EINVAL）——uildBaseName 对 cameraId 做文件名清洗。
+
+**丢弃队列中照片**
+- 设备页每台相机一个「丢弃队列」（仅在线时可用）：进入丢弃窗口（4s，每丢一项自动延长 2.5s），窗口内相机自动发送队列交出的照片会被完整读出但不保存（相机侧完成该项并清空队列），同时删除本地未完成记录与 .part；队列排空后自动恢复正常下载（新拍的照片正常保存）。
+- 新增集成测试 discardQueueDropsQueuedPhotosAndResumesNormalDownload：丢弃窗口内入队的两张被读出但不落盘，窗口过期后的新照片正常下载。
+
+**测试**：Android 38/38（ptpip 24、storage 9、transfer 5）；桌面 33/33（unit 16 + integration 12 + manager 5）+ Electron E2E 通过。
