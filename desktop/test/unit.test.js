@@ -217,3 +217,10 @@ test('续传：数据长度不符按下载中断处理，不产出最终文件',
 
 // 避免未使用告警
 void jpegBytes;
+
+test('命名：cameraId 含冒号（host:port）时文件名被清洗（Windows 可重命名）', () => {
+  const base = N.buildBaseName('DSC_0693.NEF', '10.234.123.133:15740');
+  assert.equal(base, 'DSC_0693_10.234.123.133_15740.NEF');
+  const rel = N.targetRelPath({ id: '10.234.123.133:15740', name: 'Z6', serial: '10.234.123.133:15740' }, { filename: 'DSC_0693.NEF' }, new Date(2025, 0, 2).getTime());
+  assert.ok(!rel.relPath.includes(':'), rel.relPath);
+});

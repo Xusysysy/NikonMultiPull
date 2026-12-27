@@ -120,7 +120,7 @@ class TransferIntegrationTest {
 
         // 相机 1 "关机"：另一台照常工作
         c1.stop()
-        waitUntil(8000) { a1.status.value.state != CameraRuntimeState.ONLINE && a1.status.value.state != CameraRuntimeState.DOWNLOADING }
+        waitUntil(8000) { a1.status.value.state != CameraRuntimeState.ONLINE }
         val h2 = c2.addObject("ok.jpg", 20 * 1024)
         waitUntil(12000) { repo.all().any { it.cameraId == "cam-2" && it.status == TransferStatus.DONE } }
         val rec2 = repo.all().first { it.cameraId == "cam-2" && it.status == TransferStatus.DONE }
@@ -152,5 +152,28 @@ class TransferIntegrationTest {
         assertArrayEquals(original, f.readBytes())
         assertFalse(File(done.finalPath!! + ".part").exists())
         assertTrue("应经历至少一次中断重试", (done.attempts) >= 1)
+    }
+
+    @Test fun discardQueueDropsQueuedPhotosAndResumesNormalDownload() = runBlocking {
+        val cm = cam()
+        val a = addActor(profile(cm, "cam-1"))
+        a.start(newScope())
+        a.pair()
+        waitUntil(8000) { a.status.value.state == CameraRuntimeState.ONLINE }
+        val before = cm.stats.partialReads.get()
+        assertTrue(a.discardQueue())
+        cm.addObject("drop1.jpg", 40 * 1024)
+        cm.addObject("drop2.jpg", 44 * 1024)
+        // 两张都被完整读出并丢弃（相机侧完成队列项），没有 DONE 记录
+        waitUntil(15000) { cm.stats.partialReads.get() >= before + 2 }
+        assertTrue("丢弃的照片不应保存", repo.all().none { it.status == TransferStatus.DONE })
+        // 等丢弃窗口（初始 4s）过期后恢复正常下载
+        delay(4600)
+        val h3 = cm.addObject("keep.jpg", 48 * 1024)
+        waitUntil(15000) { repo.all().any { it.status == TransferStatus.DONE } }
+        val done = repo.all().first { it.status == TransferStatus.DONE }
+        assertTrue(done.finalPath!!.endsWith("keep_cam-1.jpg"))
+        assertArrayEquals(cm.contentOf(h3), File(done.finalPath!!).readBytes())
+        assertEquals(1, repo.all().count { it.status == TransferStatus.DONE })
     }
 }

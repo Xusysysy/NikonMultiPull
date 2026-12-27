@@ -80,7 +80,7 @@ test('多相机：一台掉线/关机不影响其它相机；重新上线后自�
 
     // 相机 1 掉电：停掉 fake（连接被断开，之后 15740 端口不再监听）
     await cams[0].stop();
-    await waitFor(() => actors[0].state !== 'ONLINE' && actors[0].state !== 'DOWNLOADING', 5000);
+    await waitFor(() => actors[0].state !== 'ONLINE', 5000);
     assert.equal(actors[1].state, 'ONLINE');
     assert.equal(actors[2].state, 'ONLINE');
 

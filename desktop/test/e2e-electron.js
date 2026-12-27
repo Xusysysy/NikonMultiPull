@@ -53,7 +53,7 @@ const waitJpgs = async (page, n, timeoutMs) => {
   // 3 台都应连上（ONLINE 或正在 DOWNLOADING）
   await page.waitForFunction(() => {
     const badges = [...document.querySelectorAll('.card .badge')];
-    return badges.length === 3 && badges.every((b) => b.classList.contains('ONLINE') || b.classList.contains('DOWNLOADING'));
+    return badges.length === 3 && badges.every((b) => b.classList.contains('ONLINE'));
   }, null, { timeout: 20000 });
 
   // 配对后应自动从自动发送队列下载预置的 3 张照片（新模型：0x9010 常驻挂起，无需事件）

@@ -39,7 +39,8 @@ function dateDir(ms = Date.now()) {
  */
 function buildBaseName(originalName, cameraId) {
   const { stem, ext } = splitExt(originalName);
-  return `${stem}_${cameraId}${ext}`;
+  // cameraId 可能是 `10.234.123.133:15740` 这类含 ':' 的 id：必须清洗，否则 Windows 无法重命名
+  return `${stem}_${sanitizeName(cameraId)}${ext}`;
 }
 
 /**

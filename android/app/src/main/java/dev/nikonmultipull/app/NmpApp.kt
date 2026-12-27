@@ -85,4 +85,11 @@ class MediaStoreStorage(private val app: NmpApp) : TransferStorage {
         val name = finalPath.substringAfterLast('/')
         return MediaStoreSink(app, partFileFor(relPath, name), relPath, name, Naming.mimeType(name))
     }
+
+    override fun discardPart(finalPath: String?) {
+        if (finalPath.isNullOrBlank()) return
+        val relPath = finalPath.substringBeforeLast('/', "").let { if (it.endsWith("/")) it else "$it/" }
+        val name = finalPath.substringAfterLast('/')
+        runCatching { partFileFor(relPath, name).delete() }
+    }
 }

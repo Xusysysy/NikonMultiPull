@@ -65,3 +65,7 @@ details.logs summary { cursor: pointer; color: #8b93a7; font-size: 13px; }
 .error { color: #ff9d97; font-size: 12px; min-height: 16px; }
 .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: #232c3d; border: 1px solid #3a465e; color: #e6e8ee; padding: 8px 16px; border-radius: 999px; font-size: 13px; z-index: 60; max-width: 80vw; text-align: center; }
 .toast.hidden { display: none; }
+
+.card-progress { margin: 2px 0; }
+.card-progress .progress { height: 6px; background: #232a38; border-radius: 999px; overflow: hidden; margin-bottom: 3px; }
+.card-progress .progress i { display: block; height: 100%; background: #2d6cdf; }

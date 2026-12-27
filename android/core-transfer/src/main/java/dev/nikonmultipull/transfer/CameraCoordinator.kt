@@ -85,6 +85,9 @@ class CameraCoordinator(
         _statuses.value = _statuses.value - cameraId
     }
 
+    /** 丢弃某台相机队列中尚未保存的照片（相机自动发送队列 + 本地未完成记录） */
+    fun discardQueue(cameraId: String): Boolean = actors[cameraId]?.discardQueue() ?: false
+
     /** 供 UI/服务追加一条日志 */
     fun addLog(level: String, msg: String) = log(level, null, msg)
 

@@ -26,14 +26,19 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** 相机运行状态（UI 展示） */
-enum class CameraRuntimeState { UNPAIRED, OFFLINE, CONNECTING, PAIRING, ONLINE, DOWNLOADING, ERROR }
+/** 相机连接状态（与下载进度分离：下载中不会改变连接状态，避免「下载中/已连接」来回跳） */
+enum class CameraRuntimeState { UNPAIRED, OFFLINE, CONNECTING, PAIRING, ONLINE, ERROR }
+
+/** 当前正在下载/丢弃的队列项进度（按相机显示进度条） */
+data class TransferProgress(val filename: String, val bytes: Long, val size: Long) {
+    val percent: Int get() = if (size > 0) ((bytes * 100) / size).toInt().coerceIn(0, 100) else 0
+}
 
 data class CameraStatus(
     val profile: CameraProfile,
     val state: CameraRuntimeState = CameraRuntimeState.OFFLINE,
-    val queueLength: Int = 0,
     val downloaded: Int = 0,
+    val transfer: TransferProgress? = null,
     val lastPhotoPath: String? = null,
     val lastError: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
@@ -46,6 +51,9 @@ interface TransferStorage {
 
     /** 续传：沿用已有最终路径，.part 必须与上次一致 */
     fun createSinkForExisting(profile: CameraProfile, cameraName: String, info: ObjectInfo, finalPath: String): DownloadSink
+
+    /** 删除某条下载的本地 .part（丢弃队列/清理时用；finalPath 为 createSink/createSinkForExisting 的返回值） */
+    fun discardPart(finalPath: String?)
 }
 
 /** 目录后端：<root>/Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<cameraId>.<ext> */
@@ -67,6 +75,11 @@ class DirectoryStorage(private val rootDir: File) : TransferStorage {
         dir.mkdirs()
         return DirectorySink(File(dir, "${finalFile.name}.part"), finalFile)
     }
+
+    override fun discardPart(finalPath: String?) {
+        if (finalPath.isNullOrBlank()) return
+        runCatching { File(rootDir, "$finalPath.part").delete() }
+    }
 }
 
 /**
@@ -77,6 +90,8 @@ class DirectoryStorage(private val rootDir: File) : TransferStorage {
  *          不依赖 ObjectAdded 事件）→ 0x1008 GetObjectInfo(未就绪退避) → 0x101B 分块 → .part 断点续传
  *  - 断线（含相机掉电/休眠）：TCP keepalive 发现失效 → 关闭旧会话 → 退避重连（无限重试）；
  *          重连后再次挂起 0x9010，相机重新入队 → 按 .part 偏移续传
+ *  - 丢弃队列：discardQueue() 后相机当前自动发送队列里的照片会被完整读出但不落盘（相机侧「上传成功」并清空队列），
+ *          同时清理本地未完成记录与 .part；队列排空后自动恢复正常下载
  *  - 多机：每台相机独立 Actor/连接/队列；一台掉线或出错不影响其它相机
  */
 class CameraActor(
@@ -99,7 +114,8 @@ class CameraActor(
     private var loopJob: Job? = null
     @Volatile private var stopped = true
     @Volatile private var backoffIdx = 0
-    @Volatile private var downloading = false
+    @Volatile private var transferProgress: TransferProgress? = null
+    @Volatile private var discardUntilMs: Long = 0L
     private var downloaded = 0
     private var lastPhotoPath: String? = null
     private var lastError: String? = null
@@ -119,6 +135,7 @@ class CameraActor(
         val s = session
         session = null
         scope?.launch { runCatching { s?.close() } }
+        transferProgress = null
         updateState(CameraRuntimeState.OFFLINE)
     }
 
@@ -126,6 +143,31 @@ class CameraActor(
         if (stopped || loopJob?.isActive == true) return
         val sc = scope ?: return
         loopJob = sc.launch { runLoop() }
+    }
+
+    /**
+     * 丢弃队列中照片（设备页按钮）：
+     *  - 本地：删除该相机未完成（QUEUED/PAUSED/FAILED…）的记录与 .part；
+     *  - 相机：进入丢弃窗口，窗口内相机自动发送队列里交出的照片会被完整读出但不保存（让相机完成该队列项并清空队列）；
+     *    队列排空后（窗口到期）自动恢复为正常下载。
+     */
+    fun discardQueue(): Boolean {
+        val connected = !stopped && session != null
+        discardUntilMs = System.currentTimeMillis() + DISCARD_WINDOW_MS
+        log("INFO", "丢弃队列中照片：相机自动发送队列里的照片将不被保存")
+        scope?.launch { clearLocalPending() }
+        return connected
+    }
+
+    private fun isDiscarding(): Boolean = System.currentTimeMillis() < discardUntilMs
+
+    private suspend fun clearLocalPending() {
+        runCatching {
+            for (r in repository.all().filter { it.cameraId == profile.id && it.status != TransferStatus.DONE }) {
+                storage.discardPart(r.finalPath)
+                repository.delete(r.dedupeKey)
+            }
+        }
     }
 
     /** 首次配对（相机需停留在「连接到计算机」配对界面）：0x952B → 0x935A(0x2001)，成功后进入连接循环 */
@@ -184,10 +226,10 @@ class CameraActor(
                 if (!stopped) { lastError = e.message ?: e.javaClass.simpleName; log("WARN", "会话结束: $lastError") }
             } finally {
                 if (session === sess) session = null
+                transferProgress = null
                 runCatching { sess.close() }
             }
             if (stopped) return
-            downloading = false
             updateState(CameraRuntimeState.OFFLINE)
             val delays = listOf(1000L, 2000L, 5000L, 10000L)
             val d = delays[minOf(backoffIdx++, delays.size - 1)]
@@ -196,29 +238,85 @@ class CameraActor(
         }
     }
 
+    private enum class DlOutcome { DONE, DISCARDED, SKIPPED, FAILED }
+
     /** 会话就绪后一直挂起 0x9010 NEXT_TRANSFER；相机给出文件就下载（会话失步/断开抛异常 → 重连） */
     private suspend fun serve(sess: PtpIpSession, s: AppSettings) {
+        var skipStreak = 0
         while (!stopped && session === sess) {
             val rec = sess.nextTransfer(timeoutMs = NEXT_TRANSFER_IDLE_MS) // 失败/超时抛 PtpException → runLoop 重连
             if (rec == null) { delay(500); continue } // DeviceBusy：队列暂空，稍后再挂起
+            if (isDiscarding()) {
+                // 丢弃模式：读出数据但不落盘（相机侧完成该项并清空队列），窗口内连续丢弃
+                log("INFO", "丢弃队列项：${rec.path}（不保存）")
+                discardLocal(rec)
+                transferProgress = TransferProgress(rec.filename, 0, rec.size)
+                try {
+                    drainObject(sess, rec.handle, rec.size, s) { b -> transferProgress = TransferProgress(rec.filename, b, rec.size) }
+                } finally {
+                    transferProgress = null
+                    discardUntilMs = maxOf(discardUntilMs, System.currentTimeMillis() + DISCARD_EXTEND_MS)
+                }
+                continue
+            }
             log("INFO", "自动发送队列：${rec.path}（handle=0x${rec.handle.toString(16)}，${rec.size} 字节）")
-            downloading = true
-            updateState(CameraRuntimeState.DOWNLOADING)
+            var outcome: DlOutcome? = null
             try {
-                download(sess, rec, s)
+                outcome = download(sess, rec, s)
             } catch (e: PtpException) {
                 log("WARN", "下载 ${rec.path} 失败: ${e.code} ${e.message}")
                 // 会话失步/断开：不能在同一会话继续发命令（相机会复位连接），抛给 runLoop 重连后续传
                 if (e.code == PtpErrorCode.SESSION_DISCONNECTED || e.code == PtpErrorCode.OPERATION_TIMEOUT || e.code == PtpErrorCode.DOWNLOAD_INTERRUPTED) throw e
             } finally {
-                downloading = false
+                transferProgress = null
+            }
+            if (outcome == DlOutcome.SKIPPED) {
+                skipStreak++
+                if (skipStreak >= 3) {
+                    // 相机反复下发同一个已下载项：断开重连重新同步（避免原地空转/一直闪烁）
+                    throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "相机重复下发已下载的队列项，重连同步")
+                }
+            } else {
+                skipStreak = 0
             }
             if (session === sess && !stopped) updateState(CameraRuntimeState.ONLINE)
         }
     }
 
+    /** 丢弃某队列项的本地未完成记录与 .part（已 DONE 的保留） */
+    private suspend fun discardLocal(rec: NextTransferRecord) {
+        runCatching {
+            val key = Naming.dedupeKey(profile.id, rec.handle, rec.filename, rec.size)
+            val r = repository.find(key) ?: return@runCatching
+            if (r.status != TransferStatus.DONE) {
+                storage.discardPart(r.finalPath)
+                repository.delete(key)
+            }
+        }
+    }
+
+    /** 完整读出对象数据并丢弃（不落盘）：用于「丢弃队列」与「已下载项的重复下发」让相机完成该队列项 */
+    private suspend fun drainObject(sess: PtpIpSession, handle: Int, size: Long, s: AppSettings, onBytes: ((Long) -> Unit)? = null) {
+        var offset = 0L
+        while (offset < size) {
+            if (stopped || session !== sess) throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "会话已断开")
+            val want = minOf(s.chunkBytes.toLong(), size - offset).toInt()
+            val chunk = try {
+                sess.getPartialObject(handle, offset.toInt(), want, timeoutMs = s.transferTimeoutMs)
+            } catch (e: PtpException) {
+                throw when (e.code) {
+                    PtpErrorCode.SESSION_DISCONNECTED, PtpErrorCode.OPERATION_TIMEOUT -> e
+                    else -> PtpException(PtpErrorCode.DOWNLOAD_INTERRUPTED, e.message ?: "GetPartialObject 失败", e)
+                }
+            }
+            if (chunk.isEmpty()) throw PtpException(PtpErrorCode.DOWNLOAD_INTERRUPTED, "GetPartialObject 返回空数据")
+            offset += chunk.size
+            onBytes?.invoke(offset)
+        }
+    }
+
     /** 按队列记录下载：GetObjectInfo(未就绪退避) → 去重 → 0x101B 分块 + .part 续传 → 提交 */
-    private suspend fun download(sess: PtpIpSession, qrec: NextTransferRecord, s: AppSettings) {
+    private suspend fun download(sess: PtpIpSession, qrec: NextTransferRecord, s: AppSettings): DlOutcome {
         val handle = qrec.handle
         var info: ObjectInfo? = null
         var i = 0
@@ -242,7 +340,7 @@ class CameraActor(
             }
             lastError = "对象长时间未就绪"
             log("WARN", lastError!!)
-            return
+            return DlOutcome.FAILED
         }
         val filename = info.filename.ifBlank { qrec.filename }
         val size = if (info.size > 0) info.size.toLong() else qrec.size
@@ -250,8 +348,15 @@ class CameraActor(
         val key = Naming.dedupeKey(cameraId, handle, filename, size)
         val existing = repository.find(key)
         if (existing?.status == TransferStatus.DONE && !existing.finalPath.isNullOrBlank()) {
-            log("DEBUG", "去重：已下载 $filename")
-            return
+            // 已下载过的项被相机重新下发：把数据读完并丢弃（让相机完成该项），不重复保存
+            log("DEBUG", "去重：已下载 $filename（读出并丢弃，让相机完成队列项）")
+            transferProgress = TransferProgress(filename, 0, size)
+            try {
+                drainObject(sess, handle, size, s) { b -> transferProgress = TransferProgress(filename, b, size) }
+            } finally {
+                transferProgress = null
+            }
+            return DlOutcome.SKIPPED
         }
         val cameraName = sess.cameraName.ifBlank { profile.displayName }
         var rec = (existing ?: TransferRecord(
@@ -269,9 +374,10 @@ class CameraActor(
         }
         rec = rec.copy(tempPath = "${rec.finalPath}.part")
         repository.upsert(rec)
-        updateState(CameraRuntimeState.DOWNLOADING)
+        transferProgress = TransferProgress(filename, 0, size)
 
         var offset = 0L
+        var discarded = false
         try {
             val part = sink.partSize()
             if (part > size) { sink.resetPart(); offset = 0 } else offset = part
@@ -280,6 +386,7 @@ class CameraActor(
                 try {
                     while (offset < size) {
                         if (stopped || session !== sess) throw PtpException(PtpErrorCode.SESSION_DISCONNECTED, "会话已断开")
+                        if (isDiscarding()) discarded = true
                         val want = minOf(s.chunkBytes.toLong(), size - offset).toInt()
                         val chunk = try {
                             sess.getPartialObject(handle, offset.toInt(), want, timeoutMs = s.transferTimeoutMs)
@@ -290,14 +397,25 @@ class CameraActor(
                             }
                         }
                         if (chunk.isEmpty()) throw PtpException(PtpErrorCode.DOWNLOAD_INTERRUPTED, "GetPartialObject 返回空数据")
-                        out.write(chunk)
-                        out.flush()
                         offset += chunk.size
-                        rec = rec.copy(bytes = offset, updatedAt = System.currentTimeMillis())
+                        if (!discarded) {
+                            out.write(chunk)
+                            out.flush()
+                            rec = rec.copy(bytes = offset, updatedAt = System.currentTimeMillis())
+                            transferProgress = TransferProgress(filename, offset, size)
+                        }
                     }
                 } finally {
                     runCatching { out.close() }
                 }
+            }
+            if (discarded) {
+                // 下载途中用户点了「丢弃队列」：继续读完（上面循环已读完），然后丢弃本地记录与 .part
+                runCatching { sink.cleanupPart() }
+                runCatching { storage.discardPart(rec.finalPath) }
+                repository.delete(key)
+                log("INFO", "已丢弃队列项 $filename（不保存）")
+                return DlOutcome.DISCARDED
             }
             if (offset != size) throw PtpException(PtpErrorCode.DOWNLOAD_INTERRUPTED, "数据长度不符：期望 $size 实得 $offset")
             val committed = try {
@@ -314,10 +432,12 @@ class CameraActor(
             lastPhotoPath = committed
             lastError = null
             log("INFO", "下载完成 $cameraName/$filename -> $committed")
+            return DlOutcome.DONE
         } catch (e: StorageFailedException) {
             repository.upsert(rec.copy(status = TransferStatus.FAILED, bytes = offset, error = "STORAGE_FAILED: ${e.message}", attempts = rec.attempts + 1, updatedAt = System.currentTimeMillis()))
             lastError = e.message
             log("ERROR", "存储失败: ${e.message}")
+            return DlOutcome.FAILED
         } catch (e: PtpException) {
             val broken = e.code == PtpErrorCode.SESSION_DISCONNECTED || e.code == PtpErrorCode.OPERATION_TIMEOUT || e.code == PtpErrorCode.DOWNLOAD_INTERRUPTED
             repository.upsert(rec.copy(
@@ -333,8 +453,8 @@ class CameraActor(
         val status = CameraStatus(
             profile = profile.copy(guidHex = guidHex, paired = guidHex != null),
             state = st,
-            queueLength = if (downloading) 1 else 0,
             downloaded = downloaded,
+            transfer = transferProgress,
             lastPhotoPath = lastPhotoPath,
             lastError = lastError,
         )
@@ -345,5 +465,8 @@ class CameraActor(
     companion object {
         /** 0x9010 挂起时长：相机有文件入队才回复（可能几分钟/几小时）；连接存活由 TCP keepalive 保障 */
         private const val NEXT_TRANSFER_IDLE_MS = 24 * 3600 * 1000 // 24h（Int 足够）
+        /** 点「丢弃队列」后进入丢弃模式的初始窗口；每丢弃一项自动延长，队列排空后自动恢复 */
+        private const val DISCARD_WINDOW_MS = 4000L
+        private const val DISCARD_EXTEND_MS = 2500L
     }
 }

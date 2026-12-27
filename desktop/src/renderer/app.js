@@ -35,7 +35,7 @@ let S = { cameras: [], records: [], logs: [], saveDir: '' };
 let pinTarget = null;
 
 function cameraCard(c) {
-  const online = c.state === 'ONLINE' || c.state === 'DOWNLOADING';
+  const online = c.state === 'ONLINE';
   const needPair = !c.paired || c.state === 'UNPAIRED' || /InitFail|配对/i.test(c.lastError || '');
   return `
   <div class="card" data-id="${esc(c.id)}">
@@ -44,6 +44,7 @@ function cameraCard(c) {
       <span class="badge ${esc(c.state)}">${esc(STATE_LABEL[c.state] || c.state)}</span>
     </div>
     <div class="card-sub">${esc(c.host)}:${esc(c.port)}${c.paired ? ' · 已配对' : ' · 未配对'} · 已拉取 ${c.downloaded || 0} 张</div>
+    ${c.transfer ? (() => { const pct = Math.round((c.transfer.bytes * 100) / Math.max(1, c.transfer.size)); return `<div class="card-progress"><div class="progress"><i style="width:${pct}%"></i></div><div class="hint">正在接收 ${esc(c.transfer.filename)} · ${pct}%（${fmtBytes(c.transfer.bytes)} / ${fmtBytes(c.transfer.size)}）</div></div>`; })() : ''}
     ${c.lastError ? `<div class="card-err">${esc(c.lastError)}</div>` : ''}
     <div class="card-actions">
       ${needPair ? '<button class="btn primary" data-act="pair">配对</button>' : ''}
@@ -56,7 +57,7 @@ function cameraCard(c) {
 function render() {
   const cams = S.cameras || [];
   const recs = S.records || [];
-  const online = cams.filter((c) => c.state === 'ONLINE' || c.state === 'DOWNLOADING').length;
+  const online = cams.filter((c) => c.state === 'ONLINE').length;
   $('#summary').textContent = `在线 ${online}/${cams.length} · 已拉取 ${recs.filter((r) => r.status === 'DONE').length}`;
 
   const list = $('#cameraList');

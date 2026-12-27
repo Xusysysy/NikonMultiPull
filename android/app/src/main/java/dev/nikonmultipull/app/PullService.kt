@@ -39,8 +39,8 @@ class PullService : Service() {
         startForegroundCompat(buildNotification(0, 0))
         scope.launch {
             app.coordinator.statuses.collectLatest { map ->
-                val online = map.values.count { it.state == CameraRuntimeState.ONLINE || it.state == CameraRuntimeState.DOWNLOADING }
-                val downloading = map.values.count { it.state == CameraRuntimeState.DOWNLOADING }
+                val online = map.values.count { it.state == CameraRuntimeState.ONLINE }
+                val downloading = map.values.count { it.transfer != null }
                 runCatching { notifier.notify(NOTIFICATION_ID, buildNotification(online, downloading)) }
             }
         }

@@ -48,7 +48,7 @@ class CameraActor {
     this.session = null;
     this.stats = { downloaded: 0, failed: 0, lastPhoto: null };
     this.lastError = null;
-    this.queueLength = 0; // 1=正在下载队列项（仅显示用）
+    this.transfer = null; // {filename, bytes, size} 当前下载进度（与连接状态分离，避免「下载中/已连接」闪烁）
     this.stopped = true;
     this.backoffIdx = 0;
     this._loopPromise = null;
@@ -131,25 +131,44 @@ class CameraActor {
 
   /** 会话就绪后：一直挂起 0x9010 NEXT_TRANSFER；相机给出文件就下载（会话失步/断开则抛错交给 _loop 重连） */
   async _serve(session) {
+    let skipStreak = 0;
     for (;;) {
       if (this.stopped || this.session !== session) return;
       const rec = await session.nextTransfer({ timeoutMs: NEXT_TRANSFER_IDLE_MS });
       if (!rec) { await sleep(500); continue; } // DeviceBusy：队列暂空，稍后再挂起
       this.log('info', `自动发送队列：${rec.path}（handle=0x${Number(rec.handle).toString(16)}，${rec.size} 字节）`);
-      this.queueLength = 1;
-      this.emitState();
+      let outcome = null;
       try {
-        await this._download(session, rec);
+        outcome = await this._download(session, rec);
       } catch (e) {
-        this.queueLength = 0;
-        this.emitState();
         this.log('warn', `下载 ${rec.path} 失败: ${e.code || ''} ${e.message}`);
         // 会话失步/断开：不能在同一会话继续发命令（相机会复位连接），交给 _loop 重连后续传
         if (BROKEN_CODES.has(e.code)) throw e;
         // 其它（如 PTP 错误）：会话仍正常，继续挂起 0x9010
+      } finally {
+        this.transfer = null;
+        this.emitState();
       }
-      this.queueLength = 0;
-      this.emitState();
+      if (outcome === 'skipped') {
+        skipStreak++;
+        if (skipStreak >= 3) throw Object.assign(new Error('相机重复下发已下载的队列项，重连同步'), { code: 'SESSION_DISCONNECTED' });
+      } else {
+        skipStreak = 0;
+      }
+    }
+  }
+
+  /** 完整读出对象数据并丢弃（不落盘）：用于已下载项的重复下发，让相机完成该队列项 */
+  async _drainObject(session, handle, size) {
+    const s = this.manager.settings;
+    let offset = 0;
+    while (offset < size) {
+      if (this.stopped || this.session !== session) throw Object.assign(new Error('会话已断开'), { code: 'SESSION_DISCONNECTED' });
+      const want = Math.min(s.chunkBytes, size - offset);
+      const chunk = await session.getPartialObject(handle, offset, want, { timeoutMs: s.transferTimeoutMs });
+      if (!chunk || chunk.length === 0) throw Object.assign(new Error('GetPartialObject 返回空数据'), { code: 'DOWNLOAD_INTERRUPTED' });
+      offset += chunk.length;
+      this.transfer = { filename: this.transfer?.filename || `handle-${handle}`, bytes: offset, size };
     }
   }
 
@@ -185,8 +204,11 @@ class CameraActor {
     const key = N.dedupeKey({ cameraId, handle, filename, size });
     const existing = this.manager.records.get(key);
     if (existing && existing.status === 'DONE' && existing.finalPath && fs.existsSync(path.join(this.manager.saveDir(), existing.finalPath))) {
-      this.log('debug', `去重：已下载 ${filename}`);
-      return existing;
+      // 已下载过的项被相机重新下发：把数据读完并丢弃（让相机完成该项），不重复保存
+      this.log('debug', `去重：已下载 ${filename}（读出并丢弃，让相机完成队列项）`);
+      this.transfer = { filename, bytes: 0, size };
+      try { await this._drainObject(session, handle, size); } finally { this.transfer = null; }
+      return 'skipped';
     }
     const cameraName = session.cameraName || this.profile.cameraName || this.profile.name;
     let rec = existing || this.manager.newRecord(this, handle, filename, size);
@@ -207,7 +229,6 @@ class CameraActor {
     this.manager.records.set(key, rec);
     this.manager.save();
     this.emitState();
-    this.setState('DOWNLOADING');
 
     const destAbs = path.join(this.manager.saveDir(), rec.finalPath);
     const partAbs = `${destAbs}.part`;
@@ -219,6 +240,7 @@ class CameraActor {
       const st = await fsp.stat(partAbs);
       if (st.isFile() && st.size <= size) offset = st.size; else if (st.size > size) { await fsp.rm(partAbs, { force: true }); offset = 0; }
     } catch { /* 无 .part */ }
+    this.transfer = { filename, bytes: offset, size };
     let fd = null;
     try {
       fd = await fsp.open(partAbs, offset > 0 ? 'r+' : 'w+');
@@ -231,6 +253,7 @@ class CameraActor {
         await fd.write(chunk, 0, chunk.length, offset);
         offset += chunk.length;
         rec.bytes = offset;
+        this.transfer = { filename, bytes: offset, size };
         this.manager.emit('progress', { dedupeKey: key, written: offset, total: size });
       }
       await fd.close(); fd = null;
@@ -269,9 +292,9 @@ class CameraActor {
     this.stats.downloaded++;
     this.stats.lastPhoto = { dedupeKey: key, finalPath: rec.finalPath, filename, at: Date.now(), size };
     this.lastError = null;
-    this.setState('ONLINE');
+    this.transfer = null;
     this.log('info', `下载完成 ${cameraName}/${filename} → ${rec.finalPath}`);
-    return rec;
+    return 'done';
   }
 
   _onEvent(ev) {
@@ -433,7 +456,7 @@ class CameraManager extends EventEmitter {
       id: a.profile.id, name: a.profile.cameraName || a.profile.name, serial: a.profile.serial,
       host: a.profile.host, port: a.profile.port, paired: a.profile.paired, state: a.state,
       lastOnlineAt: a.profile.lastOnlineAt, lastError: a.profile.lastError,
-      queue: a.queueLength, downloaded: a.stats.downloaded, lastPhoto: a.stats.lastPhoto,
+      downloaded: a.stats.downloaded, lastPhoto: a.stats.lastPhoto, transfer: a.transfer,
     }));
     return {
       cameras: cams,
