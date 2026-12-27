@@ -1,160 +1,176 @@
 # NikonMultiPull
 
-同一局域网（STA 模式）内，一台 Android 手机/平板同时连接多台尼康相机，通过 **PTP/IP（TCP 15740）** 自动发现并自动拉取每台相机新拍摄的照片。不使用 USB 有线中转、不依赖相机热点直连、不使用 FTP 推送。
+> **多台尼康相机，一台手机，免 PIN 直连，18 MB RAW 约 2 秒回传。**
+> 同一局域网内通过 PTP/IP（TCP 15740）同时连接多台尼康相机，拍完即自动回传 —— 不用 USB，不用读卡器，不用装尼康官方软件。
 
-仓库包含两层交付：
+[![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white)](#-快速开始)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Compose%20%2B%20Coroutines-7F52FF?logo=kotlin&logoColor=white)](#-技术栈)
+[![Desktop](https://img.shields.io/badge/Desktop-Windows%20(Electron)-47848F?logo=electron&logoColor=white)](#-快速开始)
+[![Protocol](https://img.shields.io/badge/PTP%2FIP-Z6III%20实测%20小端-FF6F00)](#-实测数据尼康-z6iii)
+[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-| 目录 | 内容 | 状态 |
+---
+
+## ✨ 为什么是 NikonMultiPull
+
+| 亮点 | 说明 |
+|---|---|
+| 🔗 **多机并发** | 每台相机一个独立会话 / 队列 / 重连循环，同时在线、同时回传、互不阻塞；一台掉线或关机不影响其它相机 |
+| 🔓 **免 PIN 配对** | 真机协议是 `0x952B → 0x935A(0x2001)`：相机屏幕显示 PIN 仅用于人工核对，**PIN 不经网络传输**；配对一次后 GUID 持久化，以后开机自动重连 |
+| ⚡ **极速回传** | 直读相机「自动发送」队列：`0x9010` 取队首 → `0x101B` 1 MiB 分块直读；实测 18 MB NEF 约 **2.1~2.5 秒/张（≈8 MB/s）**，25 张连拍 RAW 一口气拉完 |
+| 📥 **永不漏拍** | 连接就绪后一直挂起 `0x9010 NEXT_TRANSFER`（与官方 WTU 同模型）：相机有队列项就取，不依赖事件，正在上传/事件丢失/重连期间入队的照片都能拿到 |
+| 🧩 **断点续传** | 写入 `.part` 完成后原子提交；断线 / 超时 / 相机休眠后自动重连，相机重新入队，按已有字节数续传 |
+| 🔁 **掉线自愈** | TCP keepalive + 无限退避重连；相机掉电、重启、退出界面后重新进入「连接到计算机」即自动恢复 |
+| 🗑️ **丢弃队列** | 相机队列堆积时一键丢弃：照片被读出但不保存，让相机完成并清空队列，随后恢复正常下载 |
+| 🧭 **分步引导** | 手机端点「＋」一步步指导开启尼康「连接到计算机」→ 自动扫描在线设备 → 选择连接 → 相机按确定 → 已连接 |
+| 🖥️ **双端交付** | Android 原生 App（Compose + Room + DataStore + MediaStore）＋ Windows 桌面端（Electron）＋ Python 验证脚本（`tools/nikon_pull.py`） |
+
+---
+
+## 📱 界面
+
+- **底部导航**：`设备` · `＋ 添加设备` · `设置`
+- **设备页（表格）**：`设备 | 状态 | 下载 | 操作`
+  - 状态：`已连接 / 连接中… / 配对中… / 离线·重连中 / 未配对`
+  - 下载：正在回传时显示 `下载中` + 实时速度（如 `8.4 MB/s`）
+  - 操作：`丢弃队列`（仅在线可用）、`移除`（二次确认）
+- **添加设备引导**：
+  1. 指导开启相机 `MENU → 网络菜单 → 连接到计算机（连接至 PC）`，并连到与手机相同的 Wi-Fi；
+  2. 相机屏幕显示相机名 / 等待连接界面后点「开始搜索」；
+  3. 自动扫描本机 /24 网段 15740 端口，列出在线设备（**已连接的灰色不可选**）；
+  4. 选择后自动配对连接，相机屏幕出现「配对完成」时在相机上按【确定】；
+  5. 连接成功自动返回设备页。
+- **保存位置**：`Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<相机ID>.<ext>`
+
+---
+
+## 🚀 快速开始
+
+### 1. 下载安装包（Release）
+
+| 平台 | 文件 | 说明 |
 |---|---|---|
-| [`android/`](android/) | **正式交付**：Android 原生 Kotlin 多模块工程（minSdk 26 / targetSdk 35 / Compose / 协程+Flow / Room+DataStore / 原始 TCP Socket PTP/IP / NsdManager） | 构建出 `android/dist/NikonMultiPull-debug.apk`（18.8 MB），40 个 JVM 测试通过 |
-| [`desktop/`](desktop/) | **原理验证**：Electron 桌面应用（原生 HTML/JS），同一套 PTP/IP 协议实现 + 多相机管理器 + 仿真 3 台相机界面，已打包 Windows 安装版/便携版 | 22 个 Node 测试 + Electron E2E 通过，`desktop/release/` 有安装包 |
+| Android | `NikonMultiPull-debug.apk` | 直接安装（Android 8.0+） |
+| Windows | `NikonMultiPull Setup 0.1.0.exe` | 安装版 |
+| Windows | `NikonMultiPull 0.1.0.exe` | 便携版（免安装） |
 
-> 真实尼康相机尚未验证（手头无真机）。所有设备相关结论均来自 Fake PTP/IP 服务器与协议规范，真机矩阵见 [docs/TESTING.md](docs/TESTING.md)，未验证项已明确标注。
+- GitHub Releases：<https://github.com/Xusysysy/NikonMultiPull/releases>
+- Gitee Releases：<https://gitee.com/lin-xiaochuan/nikon-multi-pull/releases>
 
-## 快速开始
+### 2. 相机设置（尼康 Z6III 实测，其它 Z 系列同菜单）
 
-### Android（正式交付）
+1. 相机连到与手机/电脑**相同的 Wi-Fi 路由器**（STA 模式）；
+2. `MENU → 网络菜单 → 连接到计算机（连接至 PC）` → 连接到网络；
+3. 建议开启 `选项 → 自动发送`：之后用**相机快门**拍照即自动入队回传；
+4. 首次连接时保持相机停在显示相机名 / 等待连接界面（此时 15740 端口开放）。
 
-```powershell
-$env:JAVA_HOME = "D:\software\AndroidStudio\jbr"          # 本机 JDK 21（Android Studio 自带 JBR）
-$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"        # 本机 SDK：platforms/android-36, build-tools 36.0.0
-cd android
-.\gradlew.bat :app:assembleDebug                            # 产出 app/build/outputs/apk/debug/app-debug.apk
-.\gradlew.bat :core-ptpip:testDebugUnitTest :core-storage:testDebugUnitTest :core-transfer:testDebugUnitTest
-```
+### 3. 手机端
 
-安装：`adb install -r android/dist/NikonMultiPull-debug.apk`（APK 已随仓库提供）。
+安装 APK → 打开 → 点底栏 **＋** → 按引导操作 → 选择搜索到的相机 → 相机屏幕出现「配对完成」按【确定】 → 回到设备页看到「已连接」→ 相机快门拍照，自动出现在相册 `Pictures/NikonMultiPull/...`。
 
-使用步骤：
-1. 手机与所有相机连接**同一个路由器/AP**（STA 模式）。
-2. 打开 App → 点「扫描局域网」（NsdManager 查询 `_ptp._tcp`）；若相机不广播 mDNS，点「手动添加 IP」填相机 IP（默认端口 15740）。
-3. 首次连接点「输入 PIN 配对」，输入相机屏幕上的 PIN；成功后 GUID 持久化到 DataStore，之后启动自动重连。
-4. 保持前台服务运行（通知栏显示「在线相机 N 台 · 正在下载 M 个」），相机拍新照片后自动下载到
-   `Pictures/NikonMultiPull/<相机名>_<序列号>/<yyyy-MM-dd>/<原文件名>_<cameraId>.<ext>`。
-
-### Electron 原理验证版
+### 4. 桌面端 / 命令行
 
 ```powershell
+# 桌面端：直接打开 release 里的安装包或便携版；也可从源码运行
 cd desktop
-npm install                 # 已安装 electron 45 / electron-builder 26 / playwright
-npm test                    # 22 个测试（帧编解码/事件/去重/命名/续传/多相机/中断重连）
-node scripts/probe.js --fake --pin 1234 --size 300000 --download "$env:TEMP\nmp-probe"   # 协议探针 CLI
-npm start                   # 打开桌面应用
-node test/e2e-electron.js   # Playwright 驱动：仿真 3 台相机 → 逐台 PIN 配对 → 拍摄 → 验证 6 个文件落盘
-npm run dist                # electron-builder 打包（release/ 已有 NikonMultiPull Setup 0.1.0.exe / 便携版）
+npm install
+npm start
+
+# Python 单文件验证脚本（仅标准库，自动扫描/连接/下载到「下载」文件夹）
+python tools/nikon_pull.py                 # 自动扫描 + 连接 + 一直等待拍照回传
+python tools/nikon_pull.py --pair          # 相机停在配对界面时使用
+python tools/nikon_pull.py --host 10.234.123.133 --watch 300
 ```
 
-桌面应用内点「仿真：3 台相机」→ 逐台输入 PIN（默认 `1234`）→「仿真拍摄」即可看到多相机同时自动拉取。
+---
 
-## 协议验证 Spike（PROMPT 要求的第一步）
+## 📊 实测数据（尼康 Z6III）
 
-`desktop/scripts/probe.js` 与 `android/core-ptpip` 的 `FakePtpCamera` + `PtpIpSession` 就是 spike：
+测试设备：Nikon Z6III（相机名 `Z6_3_8026851`），相机 Wi-Fi 与手机/电脑同一局域网（`10.234.123.x`），「连接到计算机」+「自动发送」开启。
 
-- 最小 PTP/IP 连接（InitCommandRequest/Ack、InitEventRequest/Ack）
-- PIN 配对（`pin:<PIN>`）与 GUID 持久化重连
-- `GetEvent (0x90C7)` 轮询 + 事件通道接收 `ObjectAdded (0x4002)`
-- `GetObjectInfo`（未就绪 → 退避重试）与 `GetObject`（StartData/Data/EndData 分块，1MB/512KB）
-- 3 台 Fake 相机同时在线、同时新照片、重复事件、下载中断续传、断线重连、一台断线不影响其他
+| 项目 | 实测结果 |
+|---|---|
+| 配对 | `0x952B → 0x935A(0x2001)` → 相机屏幕「配对完成」；GUID 掉电保留 |
+| 重连 | 持久化 GUID 直接握手成功（~100–200 ms）；掉电重启后仍免配对 |
+| 单张 RAW 回传 | `DSC_0580.NEF` **18,852,864 B / 2.2 s ≈ 8.6 MB/s** |
+| 连续回传 | 25 张 NEF（DSC_0580–0604，约 460 MB）连续拉取无残留 `.part` |
+| 断点续传 | 下载中途断开 → 自动重连 → 从 `.part`（17 MiB）续传完成 18,719,744 B |
+| 手机端 | 配对 → 已连接 → 自动拉取 26 张 NEF 至 MediaStore，零崩溃 |
+| 多机 | 3 台仿真相机同时在线并发下载；一台关机不影响其它，重新上线自动重连（自动化测试） |
+
+> 协议细节（小端帧格式、`0x9010` 记录结构、`0x101B` 分块、`ObjectAdded` 与队列 handle 不同、重连不重发 `ObjectAdded`、`0x9010` 挂起注意事项）见 [docs/TESTING.md](docs/TESTING.md) 第 8–11 节。
+
+---
+
+## 🧠 协议要点（实测得出，非 CIPA 标准）
+
+| 环节 | 做法 |
+|---|---|
+| 帧格式 | **小端** PTP/IP：`u32le len + u32le type + payload`；opcode `u16le`、transactionId `u32le` |
+| 连接 | `InitCommandRequest(GUID)` → `InitCommandAck` → 事件通道 `InitEventRequest` → `OpenSession(1)` |
+| 保活 | 事件通道应答相机 `ProbeRequest(13)` → `ProbeResponse(14)`；每 8 s 发 ProbeRequest；TCP keepalive（空闲 4 s） |
+| 配对 | `0x952B`（相机显示 PIN）→ `0x935A(0x2001)`（记住 GUID）→ `CloseSession` |
+| 下载 | `0x9010(0x2001) NEXT_TRANSFER`（常驻挂起，有文件才回复）→ `0x1008 GetObjectInfo` → `0x101B GetPartialObject(handle, offset, size)` 1 MiB 分块 |
+| 为什么不能浏览卡片 | 「连接到计算机」模式下 `GetObjectInfo/GetObject` 对非队列对象返回 `0x200F AccessDenied`；只有「自动发送」队列里的照片可读（与官方 WTU 一致） |
+| 远程触发 | 相机远程拍（0x9207）不进自动发送队列，需用相机快门 |
+
+---
+
+## 🏗️ 项目结构
+
+```
+NikonMultiPull/
+├── android/                    Android App（Kotlin / Compose，多模块）
+│   ├── core-ptpip              小端 PTP/IP 帧编解码、会话状态机、Fake 相机（JVM 测试用）
+│   ├── core-storage            命名/去重、.part 续传、MediaStore 写入
+│   ├── core-data               DataStore（设置/设备）、Room（传输记录）
+│   ├── core-discovery          mDNS + TCP /24 端口扫描（15740）
+│   ├── core-transfer           CameraActor（每相机一个协程：连接/0x9010/下载/重连/丢弃队列）、CameraCoordinator
+│   ├── feature-cameras         Compose：设备表格页、添加设备引导
+│   ├── feature-settings        Compose：设置页
+│   ├── app                     MainActivity、PullService 前台服务、MediaStoreStorage
+│   └── dist/NikonMultiPull-debug.apk
+├── desktop/                    Windows 桌面端（Electron，同一套协议与管理模型）+ 仿真相机
+├── tools/nikon_pull.py         单文件 Python 验证脚本（标准库）
+├── docs/                       架构说明 / 测试报告 / 计划
+└── README.md
+```
+
+**技术栈**：Kotlin 2.3 · Jetpack Compose (Material3) · Coroutines/Flow · Room · DataStore · 原始 Socket PTP/IP；Electron + Node.js；Python 3 标准库。
+
+---
+
+## ✅ 测试
+
+| 套件 | 数量 | 覆盖 |
+|---|---|---|
+| Android `core-ptpip` | 24 | 帧编解码、握手、配对、0x9010/0x101B、断线重连、续传、多相机并发、重复事件 |
+| Android `core-storage` | 9 | 命名/去重/冲突、`.part` 续传、MediaStore 逻辑 |
+| Android `core-transfer` | 5 | 配对自动下载、3 相机并发、掉线/重启重连、下载中断续传、丢弃队列 |
+| 桌面端 Node | 33 | 帧/解析/命名/续传 + Fake 会话集成 + CameraManager 多机/中断/去重/冲突 |
+| Electron E2E | 1 | 3 台仿真相机：配对 → 自动回传 6 张 → 校验 |
 
 ```powershell
-# 桌面探针（真实协议 + Fake 相机）
-cd desktop; node scripts/probe.js --fake --pin 1234
-# 连接真实相机（若有）：node scripts/probe.js --host 192.168.x.x --pin <相机PIN> --download C:\out
+# Android
+cd android; .\gradlew.bat :core-ptpip:testDebugUnitTest :core-storage:testDebugUnitTest :core-transfer:testDebugUnitTest :app:assembleDebug
+
+# 桌面端
+cd desktop; npm test; node test/e2e-electron.js; npm run dist
 ```
 
-## 模块结构（Android）
+---
 
-```
-android/
-├── core-ptpip        帧编解码（Frames.kt）、会话状态机（Session.kt）、Fake 多相机测试服务器（FakePtpCamera.kt）
-├── core-storage      Naming（去重键/命名/冲突）、ResumableDownloader（.part 续传）、MediaStoreSink
-├── core-data         AppSettings/CameraProfile（DataStore）、TransferRecord（Room）、Repository
-├── core-discovery    CameraDiscovery（NsdManager _ptp._tcp + 手动 IP + TCP 探活）
-├── core-transfer     CameraActor（每相机协程 Actor）、CameraCoordinator（多相机 + 全局 Semaphore）
-├── feature-cameras   Compose：相机列表页（扫描/手动 IP/PIN 配对/自动拉取开关/状态/最近照片/队列/错误）+ 传输记录页
-├── feature-settings  Compose：设置页（轮询间隔/并发/保存目录/日志级别/导出日志）
-└── app               Application 容器、PullService 前台服务（dataSync + 通知）、MainActivity、MediaStoreStorage
-```
+## ⚠️ 已知限制
 
-详细设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- 仅实测 **Nikon Z6III**（固件界面名 `Z6_3_8026851`）；协议与 open-tether 对 Z6 的记录一致，其它尼康机型请以实测为准；
+- 相机必须停在「连接到计算机」界面，退出/休眠后 15740 关闭（重新进入即自动重连）；
+- 相机同一时间只接受一个客户端（不要同时开两个 App/脚本连接同一台相机）；
+- 只有相机快门拍摄且开启「自动发送」的照片会入队；远程触发（0x9207）不进队列；
+- Android 12 及以下无法缩短 TCP keepalive 空闲时间（系统默认 2 小时），相机掉电时可能需要重启 App 触发重连；Android 13+ 为 4 s；
+- 桌面端安装包未签名（Windows SmartScreen 可能提示）。
 
-## 关键设计点
+---
 
-- **每相机一个 Actor**：`CameraActor` 内部串行执行连接/配对/GetEvent/GetObjectInfo/下载命令；事件轮询循环与下载队列分离；一台相机断线不影响其他相机。
-- **全局并发**：`CameraCoordinator` 用 `Semaphore(downloadConcurrency)` 限制同时下载数（默认 4，可配置）。
-- **事件检测**：不假设相机会主动推照片。默认 500ms 周期调用 Nikon `GetEvent` 轮询；事件通道单独 TCP 连接接收 `ObjectAdded`；**30 秒对账**（`GetObjectHandles`）弥补事件丢失/文件未写完。
-- **不盲下载**：收到 `ObjectAdded` 后先 `GetObjectInfo`，返回 `InvalidObjectHandle` 或大小 0 视为未就绪，指数退避重试（默认 6 次）。
-- **去重**：`cameraId|objectHandle|filename|size`，Room 持久化；重复事件/对账重复发现都跳过已 DONE 的记录。
-- **不覆盖**：`<原文件名>_<cameraId>.<ext>`，重名追加 `_1`、`_2`；`DirectorySink` 与 `MediaStoreSink` 均拒绝覆盖已存在文件。
-- **断点续传**：先写 `.part`，完成后原子重命名；中断时保留 `.part`（记录 PAUSED），重连后对账重新入队，`ResumableDownloader` 按已有字节丢弃前缀续写。
-- **错误分类**：`PtpErrorCode`（CONNECT_FAILED / CONNECT_TIMEOUT / PAIRING_REQUIRED / PAIRING_FAILED / SESSION_DISCONNECTED / OPERATION_TIMEOUT / OBJECT_NOT_READY / DOWNLOAD_INTERRUPTED / STORAGE_FAILED / PTP_ERROR / PROTOCOL_ERROR …），传输记录 `status` = QUEUED/DOWNLOADING/PAUSED/DONE/FAILED。
-- **未知协议降级**：未知 opcode/事件码只记十六进制日志，不猜测字段，会话继续运行（`Session.kt` 的 `命令通道未知帧`/`事件通道未知帧`/`未知事件` 日志）。
-- **GUID 稳定持久化**：配对成功即写入 DataStore（`CameraProfileStore`），之后 `connect(guidHex)` 不再生成随机 GUID。
-- **前台服务**：`PullService`（`foregroundServiceType="dataSync"`，Android 14+ 合规），通知实时显示在线相机数与正在下载数。
+## 📄 License
 
-## 真机实测（Nikon Z6III，2026-12-25）
-
-在真实设备（`10.234.123.133:15740`，相机名 `Z6_3_8026851`，网络菜单 → 连接到计算机 + 自动发送）上已跑通的链路，并把桌面端与 Android 端协议层改为同一套实测协议：
-
-- **帧格式**：该固件 PTP/IP 为**小端**（帧头 length/type、opcode u16、transactionId u32 全为 little-endian），与 CIPA 标准大端不同。
-- **配对**：相机处于「连接到计算机」配对界面时接受新 GUID；`OpenSession` 后调厂商操作码 **0x952B**（相机屏幕显示 PIN）→ **0x935A(0x2001)**，相机屏幕显示「配对完成」，记住该 GUID。PIN 只在相机屏幕显示，不经网络传输。
-- **重连**：用持久化 GUID 直接 `InitCommandRequest → InitCommandAck → 事件通道 → OpenSession`，无需再配对。
-- **自动发送下载**：「连接到计算机」模式下对卡片对象的 `GetObjectInfo`/`GetObject` 返回 **0x200F AccessDenied**（与官方 WTU 行为一致）。开启相机「自动发送」并用相机快门拍照后，相机把文件放入发送队列：
-  `ObjectAdded(0x4002) 事件 → 0x9010(NEXT_TRANSFER, 0x2001) 取队首记录(handle/路径/大小) → 0x1008 GetObjectInfo → 0x101B(GetPartialObject, 偏移+长度) 分块读取`。
-- **实测结果**：`0x9010` 取到 `DCIM/134SH___/DSC_0576.NEF`（16,589,312 字节），`0x101B` 分块下载完整，文件头 `II*\0`（TIFF/NEF）校验通过，sha256 `c6a66a78218e86496796737043141eed74bf2085b8d32e6a967f3ddfac5409e5`，相机屏幕显示「上传成功」。
-- **事件通道保活**：相机在事件通道会发 `ProbeRequest(13)`，需回 `ProbeResponse(14)`；客户端每 8s 也发一次 ProbeRequest。
-
-复现脚本（`desktop/scripts/`）：
-- `pair-probe.js`：0x952B/0x935A 配对探针
-- `verify-reconnect.js`：GUID 重连 + 句柄/设备信息验证
-- `queue-download.js`：0x9010 → 0x101B 真实下载
-- `real-camera-wait.js`：桌面端 CameraManager 全流程（等相机快门拍照并自动拉取）
-
-> 真机验证后，Android 端 `core-ptpip` / `core-transfer` 与桌面端同步改为小端 + 0x952B/0x935A + 0x9010/0x101B 流程；新 APK 已重新构建（`android/dist/NikonMultiPull-debug.apk`）。多相机同时真机、mDNS 扫描与 Android 端真机运行仍待在真机上补测。
-
-## 与 PROMPT 的差异（如实说明）
-
-1. **targetSdk 35**：`app/build.gradle.kts` 显式设置 `targetSdk = 35`；本机仅装 `android-36` 平台，`compileSdk = 36`（AGP 9 要求 compileSdk ≥ targetSdk 即可）。构建成功。
-2. **AGP 9.3.2 + Gradle 9.9.4 + Kotlin 2.3.10**：AGP 9 内置 Kotlin 支持，模块不再应用 `org.jetbrains.kotlin.android` 插件。
-3. **协议以实测为准**：最初按 CIPA 大端 + `pin:` 握手实现；真机（Z6III）实测后改为**小端 PTP/IP**，配对为 `0x952B → 0x935A(0x2001)`，下载为「自动发送队列」`0x9010 → 0x101B`（"连接到计算机" 模式下相机禁止卡片浏览，GetObjectInfo/GetObject 返回 0x200F）。该行为与开源项目 open-tether 对 Z6（固件 3.80）的记录一致（`docs`/参考来源见下）。
-4. **MediaStore 写入**：Android 10+ 用 `RELATIVE_PATH + IS_PENDING` 写 `Pictures/NikonMultiPull/...`；Android 8/9 写 App 专用外部目录 `Android/data/dev.nikonmultipull.app/files/Pictures/...`。
-5. **真机覆盖范围**：仅 Z6III 单台验证了配对、GUID 重连、0x9010/0x101B 下载；多相机同时在线、Android 端运行、mDNS 发现与文件名/去重等仍以 Fake 服务器测试为准，真机矩阵中标「未验证」。
-
-## 测试与验收
-
-| 项目 | 命令 | 结果 |
-|---|---|---|
-| 桌面 Node 测试 | `cd desktop; npm test` | 22/22 通过（帧编解码、事件解析、去重键、命名冲突、续传、配对/重连、延迟 ObjectAdded、未就绪重试、下载中断续传、3 相机并发、断线隔离） |
-| Electron E2E | `cd desktop; node test/e2e-electron.js` | 通过：仿真 3 台相机 → PIN 配对 → 拍摄 → 6 个 JPG 落盘（`E2E_PASS`） |
-| Android core-ptpip | `gradlew :core-ptpip:testDebugUnitTest` | 22/22 通过（9 帧编解码 + 13 集成：配对/重连/事件/未就绪/中断/3 相机/断线隔离/重复事件/未知事件/设备信息） |
-| Android core-storage | `gradlew :core-storage:testDebugUnitTest` | 9/9 通过（去重键、命名、冲突、续传、拒绝覆盖） |
-| Android core-transfer | `gradlew :core-transfer:testDebugUnitTest` | 9/9 通过（3 相机同时新照片、重复事件、未就绪重试/失败、下载中断续传、断网恢复补拉、重启恢复、文件名冲突、单相机离线隔离） |
-| APK 构建 | `gradlew :app:assembleDebug` | 成功：`android/dist/NikonMultiPull-debug.apk` |
-| Windows 打包 | `cd desktop; npm run dist` | 成功：`desktop/release/NikonMultiPull Setup 0.1.0.exe`、`NikonMultiPull 0.1.0.exe` |
-
-详细测试报告：[docs/TESTING.md](docs/TESTING.md)。性能验收（3 台各 1 张 10MB < 60s、5 台在线 10 分钟无崩溃）**未在真实局域网/真机上执行**；本机回环 Fake 环境下 3 台各 96KB 并发下载 < 2s（见测试报告），不能代表 Wi-Fi 实测。
-
-## 已知限制
-
-- 真机未验证：PIN 配对握手字段、`GetEvent` 在具体机型上的超时行为、mDNS `_ptp._tcp` 实际 TXT 字段名（当前读 `serial`/`model` 的常见写法）均需真机确认。
-- 真实尼康机型对 PTP/IP 的实现差异（部分老机型只支持相机热点/仅 USB）需逐一验证；不支持 PTP/IP 的机型会表现为连接被拒或握手失败（日志中会有 `InitFail 0x...`）。
-- 下载续传依赖“相机 GetObject 总是从对象开头返回”，PTP 标准无 Range；续传时丢弃前缀会多耗一些流量。
-- 未做多网卡/多网段路由、IPv6 扫描、相机热点直连、FTP、远程控制/实时取景/视频直播/云同步（PROMPT 非目标）。
-- `android/app` 的 `MediaStoreStorage` 冲突解析依赖 MediaStore 查询，仅在 Android 10+ 生效；8/9 走 App 外部目录。
-- 未在 Android 模拟器/真机上跑 UI 冒烟（本机有模拟器二进制但无系统镜像运行），APK 已构建、JVM 层测试全部通过。
-
-## 参考与致谢
-
-按 PROMPT 要求列出参考过的开源项目（仅参考协议/架构思路，未复制不兼容许可证代码）：
-
-- [ccAzy/nikon-tether-android-plus](https://github.com/ccAzy/nikon-tether-android-plus)
-- [Chocosawse/OhMy](https://github.com/Chocosawse/OhMy)
-- [nugamus/open-tether](https://github.com/nugamus/open-tether)
-
-协议依据：CIPA PTP-IP 1.0 规范、PTP 1.1 规范（公开部分）。
-
-## 文档
-
-- [docs/PLAN.md](docs/PLAN.md) — 实现计划、技术假设、风险清单
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架构图、并发模型、协议适配层、数据模型
-- [docs/TESTING.md](docs/TESTING.md) — 测试报告、复现命令、真机验证矩阵（含未验证项）、性能记录
+[MIT](LICENSE) © 2026 linxc

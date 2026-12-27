@@ -23,7 +23,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -44,13 +49,14 @@ fun DevicesScreen(
     onDiscardQueue: (String) -> Unit,
     onRemove: (String) -> Unit,
 ) {
+    var pendingRemove by remember { mutableStateOf<CameraStatus?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Text("设备（${statuses.size}）", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(6.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("设备", Modifier.weight(1.5f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
             Text("状态", Modifier.weight(0.95f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
-            Text("进度", Modifier.weight(1.25f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
+            Text("下载", Modifier.weight(1.25f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline)
             Text("操作", Modifier.width(96.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.outline, textAlign = TextAlign.End)
         }
         HorizontalDivider()
@@ -66,11 +72,25 @@ fun DevicesScreen(
         } else {
             LazyColumn(Modifier.weight(1f)) {
                 items(statuses, key = { "dev:" + it.profile.id }) { st ->
-                    DeviceRow(st = st, onDiscardQueue = onDiscardQueue, onRemove = onRemove)
+                    DeviceRow(st = st, onDiscardQueue = onDiscardQueue, onRemove = { pendingRemove = st })
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
             }
         }
+    }
+    pendingRemove?.let { st ->
+        val name = st.profile.displayName.ifBlank { st.profile.host }
+        AlertDialog(
+            onDismissRequest = { pendingRemove = null },
+            title = { Text("移除设备？") },
+            text = { Text("将断开与「$name」的连接并删除该设备配置。\n已保存到手机的照片不受影响，重新连接时可再次添加。") },
+            confirmButton = {
+                TextButton(onClick = { onRemove(st.profile.id); pendingRemove = null }) {
+                    Text("移除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingRemove = null }) { Text("取消") } },
+        )
     }
 }
 
@@ -101,11 +121,10 @@ private fun DeviceRow(st: CameraStatus, onDiscardQueue: (String) -> Unit, onRemo
         Column(Modifier.weight(1.25f).padding(end = 4.dp)) {
             val t = st.transfer
             if (t != null) {
-                LinearProgressIndicator(progress = { t.percent / 100f }, modifier = Modifier.fillMaxWidth().height(5.dp))
-                Spacer(Modifier.height(2.dp))
+                Text("下载中", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 Text(
-                    "${t.percent}% ${fmtSize(t.bytes)}/${fmtSize(t.size)}",
-                    fontSize = 9.sp, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    if (t.speedBps > 0) fmtSpeed(t.speedBps) else "…",
+                    fontSize = 10.sp, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             } else {
                 Text("—", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
@@ -132,6 +151,13 @@ fun fmtSize(n: Long): String = when {
     n < 1024 -> "$n B"
     n < 1024 * 1024 -> String.format("%.1f KB", n / 1024.0)
     else -> String.format("%.1f MB", n / 1024.0 / 1024.0)
+}
+
+fun fmtSpeed(bps: Long): String = when {
+    bps <= 0 -> "…"
+    bps < 1024 -> "$bps B/s"
+    bps < 1024 * 1024 -> String.format("%.1f KB/s", bps / 1024.0)
+    else -> String.format("%.1f MB/s", bps / 1024.0 / 1024.0)
 }
 
 fun stateLabel(s: CameraRuntimeState): String = when (s) {

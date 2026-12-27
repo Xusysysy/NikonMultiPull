@@ -67,7 +67,11 @@ function render() {
   $$('.card', list).forEach((card) => {
     const id = card.dataset.id;
     card.querySelector('[data-act="pair"]')?.addEventListener('click', () => openPin(id));
-    card.querySelector('[data-act="remove"]')?.addEventListener('click', () => window.nmp.removeCamera(id));
+    card.querySelector('[data-act="remove"]')?.addEventListener('click', () => {
+      const c = (S.cameras || []).find((x) => x.id === id);
+      const nm = c ? (c.name || c.id) : id;
+      if (window.confirm(`移除设备「${nm}」？\n将断开连接并删除该设备配置（已保存的照片不受影响）。`)) window.nmp.removeCamera(id);
+    });
   });
 
   $('#saveDirText').textContent = S.saveDir || '';

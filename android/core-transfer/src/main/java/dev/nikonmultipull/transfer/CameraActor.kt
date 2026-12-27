@@ -29,8 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** 相机连接状态（与下载进度分离：下载中不会改变连接状态，避免「下载中/已连接」来回跳） */
 enum class CameraRuntimeState { UNPAIRED, OFFLINE, CONNECTING, PAIRING, ONLINE, ERROR }
 
-/** 当前正在下载/丢弃的队列项进度（按相机显示进度条） */
-data class TransferProgress(val filename: String, val bytes: Long, val size: Long) {
+/** 当前正在下载/丢弃的队列项状态（UI 显示「下载中 + 下载速度」） */
+data class TransferProgress(val filename: String, val bytes: Long, val size: Long, val speedBps: Long = 0) {
     val percent: Int get() = if (size > 0) ((bytes * 100) / size).toInt().coerceIn(0, 100) else 0
 }
 
@@ -115,6 +115,9 @@ class CameraActor(
     @Volatile private var stopped = true
     @Volatile private var backoffIdx = 0
     @Volatile private var transferProgress: TransferProgress? = null
+    @Volatile private var speedBps: Long = 0
+    private var lastSpeedBytes: Long = 0
+    private var lastSpeedTs: Long = 0
     @Volatile private var discardUntilMs: Long = 0L
     private var downloaded = 0
     private var lastPhotoPath: String? = null
@@ -250,9 +253,9 @@ class CameraActor(
                 // 丢弃模式：读出数据但不落盘（相机侧完成该项并清空队列），窗口内连续丢弃
                 log("INFO", "丢弃队列项：${rec.path}（不保存）")
                 discardLocal(rec)
-                transferProgress = TransferProgress(rec.filename, 0, rec.size)
+                beginTransfer(rec.filename, rec.size, 0)
                 try {
-                    drainObject(sess, rec.handle, rec.size, s) { b -> transferProgress = TransferProgress(rec.filename, b, rec.size) }
+                    drainObject(sess, rec.handle, rec.size, s) { b -> advanceTransfer(rec.filename, b, rec.size) }
                 } finally {
                     transferProgress = null
                     discardUntilMs = maxOf(discardUntilMs, System.currentTimeMillis() + DISCARD_EXTEND_MS)
@@ -350,9 +353,9 @@ class CameraActor(
         if (existing?.status == TransferStatus.DONE && !existing.finalPath.isNullOrBlank()) {
             // 已下载过的项被相机重新下发：把数据读完并丢弃（让相机完成该项），不重复保存
             log("DEBUG", "去重：已下载 $filename（读出并丢弃，让相机完成队列项）")
-            transferProgress = TransferProgress(filename, 0, size)
+            beginTransfer(filename, size, 0)
             try {
-                drainObject(sess, handle, size, s) { b -> transferProgress = TransferProgress(filename, b, size) }
+                drainObject(sess, handle, size, s) { b -> advanceTransfer(filename, b, size) }
             } finally {
                 transferProgress = null
             }
@@ -374,13 +377,13 @@ class CameraActor(
         }
         rec = rec.copy(tempPath = "${rec.finalPath}.part")
         repository.upsert(rec)
-        transferProgress = TransferProgress(filename, 0, size)
 
         var offset = 0L
         var discarded = false
         try {
             val part = sink.partSize()
             if (part > size) { sink.resetPart(); offset = 0 } else offset = part
+            beginTransfer(filename, size, offset)
             if (offset < size) {
                 val out = sink.openPartAppend(offset)
                 try {
@@ -402,7 +405,7 @@ class CameraActor(
                             out.write(chunk)
                             out.flush()
                             rec = rec.copy(bytes = offset, updatedAt = System.currentTimeMillis())
-                            transferProgress = TransferProgress(filename, offset, size)
+                            advanceTransfer(filename, offset, size)
                         }
                     }
                 } finally {
@@ -447,6 +450,27 @@ class CameraActor(
             lastError = e.message
             throw e // serve 根据错误码决定是否重连（broken 抛出→重连；其它继续 0x9010）
         }
+    }
+
+    /** 开始传输（或丢弃/去重读出）：重置速度采样 */
+    private fun beginTransfer(filename: String, size: Long, bytes: Long) {
+        speedBps = 0
+        lastSpeedBytes = bytes
+        lastSpeedTs = System.currentTimeMillis()
+        transferProgress = TransferProgress(filename, bytes, size, 0)
+    }
+
+    /** 推进传输：按 250ms 窗口算瞬时速度并做平滑（EMA 0.6/0.4） */
+    private fun advanceTransfer(filename: String, bytes: Long, size: Long) {
+        val now = System.currentTimeMillis()
+        val dt = now - lastSpeedTs
+        if (dt >= 250) {
+            val inst = ((bytes - lastSpeedBytes) * 1000L / dt).coerceAtLeast(0)
+            speedBps = if (speedBps <= 0) inst else (speedBps * 6 + inst * 4) / 10
+            lastSpeedBytes = bytes
+            lastSpeedTs = now
+        }
+        transferProgress = TransferProgress(filename, bytes, size, speedBps)
     }
 
     private fun updateState(st: CameraRuntimeState) {
