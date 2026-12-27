@@ -169,6 +169,7 @@ class CameraActor {
       if (!chunk || chunk.length === 0) throw Object.assign(new Error('GetPartialObject 返回空数据'), { code: 'DOWNLOAD_INTERRUPTED' });
       offset += chunk.length;
       this.transfer = { filename: this.transfer?.filename || `handle-${handle}`, bytes: offset, size };
+      this.emitState();
     }
   }
 
@@ -255,6 +256,7 @@ class CameraActor {
         rec.bytes = offset;
         this.transfer = { filename, bytes: offset, size };
         this.manager.emit('progress', { dedupeKey: key, written: offset, total: size });
+        this.emitState(); // 让渲染层实时看到「正在接收 + 百分比」
       }
       await fd.close(); fd = null;
       if (offset !== size) throw Object.assign(new Error(`数据长度不符：期望 ${size}，实得 ${offset}`), { code: 'DOWNLOAD_INTERRUPTED' });

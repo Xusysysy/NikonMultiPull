@@ -261,6 +261,7 @@ class CameraActor(
                     drainObject(sess, rec.handle, rec.size, s) { b -> advanceTransfer(rec.filename, b, rec.size) }
                 } finally {
                     transferProgress = null
+                    publishCurrent()
                     discardUntilMs = maxOf(discardUntilMs, System.currentTimeMillis() + DISCARD_EXTEND_MS)
                 }
                 continue
@@ -455,15 +456,16 @@ class CameraActor(
         }
     }
 
-    /** 开始传输（或丢弃/去重读出）：重置速度采样 */
+    /** 开始传输（或丢弃/去重读出）：重置速度采样，并立即推给 UI（显示「下载中」） */
     private fun beginTransfer(filename: String, size: Long, bytes: Long) {
         speedBps = 0
         lastSpeedBytes = bytes
         lastSpeedTs = System.currentTimeMillis()
         transferProgress = TransferProgress(filename, bytes, size, 0)
+        publishCurrent()
     }
 
-    /** 推进传输：按 250ms 窗口算瞬时速度并做平滑（EMA 0.6/0.4） */
+    /** 推进传输：按 250ms 窗口算瞬时速度并做平滑（EMA 0.6/0.4），节流推给 UI */
     private fun advanceTransfer(filename: String, bytes: Long, size: Long) {
         val now = System.currentTimeMillis()
         val dt = now - lastSpeedTs
@@ -472,8 +474,24 @@ class CameraActor(
             speedBps = if (speedBps <= 0) inst else (speedBps * 6 + inst * 4) / 10
             lastSpeedBytes = bytes
             lastSpeedTs = now
+            transferProgress = TransferProgress(filename, bytes, size, speedBps)
+            publishCurrent()
         }
-        transferProgress = TransferProgress(filename, bytes, size, speedBps)
+    }
+
+    /** 只刷新状态流（连接状态不变，只带最新 transfer 进度/速度）——下载过程中节流调用，避免 UI 看不到「下载中」 */
+    private fun publishCurrent() {
+        val cur = _status.value
+        val status = CameraStatus(
+            profile = profile.copy(guidHex = guidHex, paired = guidHex != null),
+            state = cur.state,
+            downloaded = downloaded,
+            transfer = transferProgress,
+            lastPhotoPath = lastPhotoPath,
+            lastError = lastError,
+        )
+        _status.value = status
+        notifier(status)
     }
 
     private fun updateState(st: CameraRuntimeState) {

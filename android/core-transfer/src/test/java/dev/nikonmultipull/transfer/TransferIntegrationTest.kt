@@ -54,10 +54,14 @@ class TransferIntegrationTest {
 
     private fun newScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
 
-    private fun addActor(profile: CameraProfile, s: AppSettings = settings(), singleFolder: Boolean = false): CameraActor {
+    private fun addActor(
+        profile: CameraProfile, s: AppSettings = settings(), singleFolder: Boolean = false,
+        notifier: (CameraStatus) -> Unit = {},
+    ): CameraActor {
         val actor = CameraActor(
             profile, { s }, repo, DirectoryStorage(tmp.root) { singleFolder },
             sessionFactory = { host, port, _ -> PtpIpSession(host, port, Dispatchers.IO) },
+            notifier = notifier,
             log = { lvl, msg -> if (lvl == "ERROR" || lvl == "WARN") System.err.println("[test][$lvl] $msg") },
         )
         actors += actor
@@ -152,6 +156,24 @@ class TransferIntegrationTest {
         assertArrayEquals(original, f.readBytes())
         assertFalse(File(done.finalPath!! + ".part").exists())
         assertTrue("应经历至少一次中断重试", (done.attempts) >= 1)
+    }
+
+    @Test fun transferStatusAndSpeedPublishedWhileDownloading() = runBlocking {
+        val cm = cam()
+        cm.chunkDelayMs = 300 // 慢速：每 1MiB 块延迟 300ms，让速度采样窗口触发
+        val seen = java.util.concurrent.CopyOnWriteArrayList<TransferProgress>()
+        val a = addActor(profile(cm, "cam-1"), notifier = { st -> st.transfer?.let { seen.add(it) } })
+        a.start(newScope())
+        a.pair()
+        waitUntil(8000) { a.status.value.state == CameraRuntimeState.ONLINE }
+        cm.addObject("DSC_0710.NEF", 2 * 1024 * 1024)
+        waitUntil(15000) { repo.all().any { it.status == TransferStatus.DONE } }
+        // 下载过程中状态流里应能看到 transfer（UI 显示「下载中」），且带速度
+        assertTrue("下载中状态未推给 UI", seen.isNotEmpty())
+        assertTrue("下载速度应 > 0", seen.any { it.speedBps > 0 })
+        // 下载完成后 transfer 应清空（UI 恢复空闲）
+        waitUntil(3000) { a.status.value.transfer == null }
+        assertEquals(CameraRuntimeState.ONLINE, a.status.value.state)
     }
 
     @Test fun singleFolderModeIgnoresCameraAndDate() = runBlocking {

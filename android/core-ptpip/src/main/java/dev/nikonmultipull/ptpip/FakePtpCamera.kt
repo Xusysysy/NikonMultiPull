@@ -46,6 +46,8 @@ class FakePtpCamera(
     @Volatile var pairingMode: Boolean = true
     @Volatile private var pendingGuid: String? = null
     @Volatile var failDownloadAfterBytes: Int? = null
+    /** 测试用：0x101B 每块延迟毫秒（模拟慢速回传，用于验证速度显示） */
+    @Volatile var chunkDelayMs: Long = 0
     @Volatile private var servedForInterrupt: Int = 0
     @Volatile private var downloadInProgress: Pair<Int, Int>? = null
     @Volatile var requeueOnDisconnect: Boolean = true
@@ -295,6 +297,8 @@ class FakePtpCamera(
                     return
                 }
                 stats.partialReads.incrementAndGet()
+                val delayMs = chunkDelayMs
+                if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
                 var len = minOf(want, maxOf(0, obj.data.size - offset))
                 if (limit != null) {
                     val remain = maxOf(0, limit - servedForInterrupt)
